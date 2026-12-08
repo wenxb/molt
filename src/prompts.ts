@@ -12,6 +12,7 @@ export const STATIC_MOLT_DOCTRINE = `<molt-instructions>
 - Retrieve lost details only when actually needed: call search_folded first, then decompress the specific block or range. Never call search_folded/decompress immediately after compress to verify a block you just created.
 - When a self-contained phase is fully finished and large older tool outputs have been digested, you may proactively call compress to fold that settled range.
 - Call compress standalone (no accompanying prose or parallel tools) so the carrier turn can be cleanly elided afterwards.
+- If you skip or defer compression, continue the user's task SILENTLY — never mention <molt-nudge>, compression decisions, or internal mXXXX refs in your user-facing reply.
 </molt-instructions>`;
 
 export const DEFAULT_COMPRESS_PHILOSOPHY = `只压缩最老的、产出已被消化的区间。

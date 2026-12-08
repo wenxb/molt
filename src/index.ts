@@ -4,10 +4,10 @@ import { refreshStatusBar, registerMoltCommand } from "./commands.ts";
 import { loadConfig } from "./config.ts";
 import { EconomicsEngine } from "./economics.ts";
 import { buildFoldedView } from "./fold-view.ts";
-import { buildTransientNudgeMessage } from "./nudge.ts";
+import { injectTransientNudge } from "./nudge.ts";
 import { injectStaticDoctrine } from "./prompts.ts";
 import { replayBranchState } from "./state.ts";
-import { estimateMessageTokens, estimateMessagesTokens } from "./tokens.ts";
+import { estimateMessagesTokens } from "./tokens.ts";
 import { createCompressTool } from "./tools/compress.ts";
 import {
   SecureExportManager,
@@ -146,10 +146,15 @@ export default function moltExtension(pi: ExtensionAPI): void {
     const view = buildFoldedView(messages, alignment, branchState);
     const modelKey = buildModelKey(ctx);
     const renderedEstimateBeforeNudge = estimateMessagesTokens(view.messages);
+    const stableRenderedEstimate = Math.max(
+      0,
+      renderedEstimateBeforeNudge - view.retainedTailCarrierTokens
+    );
 
     const decision = economics.evaluateNudge({
       alignment,
       renderedMessages: view.messages,
+      retainedCarrierTokens: view.retainedTailCarrierTokens,
       unfoldedPrunedIds: view.unfoldedPrunedEntryIds,
       branchState,
       config,
@@ -162,26 +167,41 @@ export default function moltExtension(pi: ExtensionAPI): void {
     let transientNudgeTokens = 0;
 
     if (decision.shouldNudge) {
-      const nudgeMsg = buildTransientNudgeMessage(decision, config);
-      transientNudgeTokens = estimateMessageTokens(nudgeMsg);
-      outMessages.push(nudgeMsg);
+      const injected = injectTransientNudge({
+        messages: outMessages,
+        decision,
+        config,
+        api: ctx.model?.api,
+      });
+      transientNudgeTokens = injected.transientNudgeTokens;
       economics.commitNudge(decision, config, transientNudgeTokens);
       hadTransientNudge = true;
     }
 
     const nowMs = Date.now();
+    const overheadTokens =
+      economics.billingBaseline?.overhead ??
+      cacheLedger.getEstimatedSystemPromptTokens();
+    const transientTailTokens =
+      transientNudgeTokens + view.retainedTailCarrierTokens;
+
     const { fingerprints, systemPromptHash } = cacheLedger.recordOutboundContext(
       outMessages,
       modelKey,
-      nowMs
+      nowMs,
+      {
+        transientTailTokens,
+        overheadTokens,
+      }
     );
 
     economics.recordSentContext({
       activeBlocksSig: branchState.activeBlocksSig,
       unfoldedPrunedIds: view.unfoldedPrunedEntryIds,
-      renderedEstimate: renderedEstimateBeforeNudge,
+      renderedEstimate: stableRenderedEstimate,
       hadTransientNudge,
       transientNudgeTokens,
+      retainedCarrierTokens: view.retainedTailCarrierTokens,
       modelKey,
       messageFingerprints: fingerprints,
       systemPromptHash,

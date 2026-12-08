@@ -205,7 +205,9 @@ describe("edge cases: circuit breaker, gating, multi-step undo, LRU 32, stall cy
     const cmd = rt.commands.get("molt")!;
 
     await compress.execute("c1", { content: "m0002..m0002 [v1]\nSummary revision one with at least fifty characters in body." }, undefined, undefined, rt.ctx);
+    rt.entries.push(mkMsg("u_next1", rt.entries[rt.entries.length - 1]!.id, { role: "user", content: "Now refine b1 to v2 please.", timestamp: 1003 }));
     await compress.execute("c2", { content: "b1 [v2]\nSummary revision two with at least fifty characters in body." }, undefined, undefined, rt.ctx);
+    rt.entries.push(mkMsg("u_next2", rt.entries[rt.entries.length - 1]!.id, { role: "user", content: "Now refine b1 to v3 please.", timestamp: 1004 }));
     await compress.execute("c3", { content: "b1 [v3]\nSummary revision three with at least fifty characters in body." }, undefined, undefined, rt.ctx);
 
     const getB1 = () =>

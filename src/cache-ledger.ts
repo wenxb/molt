@@ -1,35 +1,189 @@
 import { fnv1a32 } from "./branch-align.ts";
 import { extractPromptTokensFromUsage } from "./economics.ts";
-import { estimateMessageTokens, formatTokens } from "./tokens.ts";
+import {
+  estimateMessageTokens,
+  estimateTextTokens,
+  formatTokens,
+} from "./tokens.ts";
 import type {
   AgentMessage,
   BlockTier,
   CacheTurnRecord,
+  ContentBlock,
   FoldEconomicsEntry,
+  ImageContentBlock,
   MessageUsage,
   PricingMultipliers,
+  ToolCallContentBlock,
 } from "./types.ts";
 
 export const MAX_LEDGER_TURNS = 2_000;
 export const FOLD_COOLING_WINDOW_TURNS = 4;
 
-interface OutboundSignature {
+export interface OutboundSignature {
   messageFingerprints: string[];
   messageTokenWeights: number[];
   systemPromptHash: string;
+  overheadTokens?: number;
+  transientTailTokens?: number;
   modelKey: string;
   sentAtMs: number;
 }
 
+const VOLATILE_BLOCK_KEYS = new Set([
+  "partialArgs",
+  "partialJson",
+  "streamIndex",
+  "duration",
+  "index",
+  "completedAt",
+  "contextSnapshot",
+  "upstreamProvider",
+  "usage",
+  "cost",
+  "disabledFeatures",
+  "toolCallAbortMessages",
+  "errorMessage",
+]);
+
+function projectWireContentBlock(block: ContentBlock): Record<string, unknown> {
+  if (block.type === "text") {
+    return {
+      type: "text",
+      text: typeof block.text === "string" ? block.text : "",
+    };
+  }
+  if (block.type === "thinking") {
+    const thinking =
+      typeof block.thinking === "string"
+        ? block.thinking
+        : typeof block.text === "string"
+          ? block.text
+          : "";
+    const sig =
+      typeof block.thinkingSignature === "string"
+        ? block.thinkingSignature
+        : typeof block.signature === "string"
+          ? block.signature
+          : undefined;
+    return sig !== undefined
+      ? { type: "thinking", thinking, signature: sig }
+      : { type: "thinking", thinking };
+  }
+  if (block.type === "redactedThinking" || block.type === "redacted_thinking") {
+    return {
+      type: block.type,
+      data: typeof block.data === "string" ? block.data : "",
+    };
+  }
+  if (block.type === "toolCall") {
+    const tc = block as ToolCallContentBlock;
+    return {
+      type: "toolCall",
+      id: typeof tc.id === "string" ? tc.id : "",
+      name: typeof tc.name === "string" ? tc.name : "",
+      arguments: tc.arguments,
+    };
+  }
+  if (block.type === "image") {
+    const img = block as ImageContentBlock;
+    const rawData =
+      typeof img.data === "string"
+        ? img.data
+        : typeof img.source?.data === "string"
+          ? img.source.data
+          : undefined;
+    return {
+      type: "image",
+      mimeType: img.mimeType ?? img.mediaType ?? img.source?.media_type,
+      url: img.url ?? img.source?.url,
+      dataHash: rawData !== undefined ? fnv1a32(rawData) : undefined,
+    };
+  }
+
+  const out: Record<string, unknown> = { type: block.type };
+  for (const key of Object.keys(block)) {
+    if (key === "type" || VOLATILE_BLOCK_KEYS.has(key)) continue;
+    out[key] = block[key];
+  }
+  return out;
+}
+
+function projectWireMessage(
+  m: AgentMessage,
+  contentOverride?: string | ContentBlock[]
+): Record<string, unknown> {
+  const rawContent = contentOverride !== undefined ? contentOverride : m.content;
+  let content: unknown;
+  if (typeof rawContent === "string") {
+    content = rawContent;
+  } else if (Array.isArray(rawContent)) {
+    const projected: Record<string, unknown>[] = [];
+    for (const b of rawContent) {
+      if (b && typeof b === "object") {
+        projected.push(projectWireContentBlock(b));
+      }
+    }
+    content = projected;
+  }
+
+  const out: Record<string, unknown> = { role: m.role };
+  if (content !== undefined) out.content = content;
+  if (m.toolCallId !== undefined) out.toolCallId = m.toolCallId;
+  if (m.toolName !== undefined) out.toolName = m.toolName;
+  if (m.isError === true) out.isError = true;
+  if (m.command !== undefined) out.command = m.command;
+  if (m.output !== undefined) out.output = m.output;
+  if (m.summary !== undefined) out.summary = m.summary;
+  if (m.customType !== undefined) out.customType = m.customType;
+  if (m.files !== undefined) out.files = m.files;
+  if (m.prunedAt !== undefined) out.prunedAt = m.prunedAt;
+  return out;
+}
+
+/**
+ * F4: Compute pure wire-projected fingerprints immune to omp post-turn runtime metadata
+ * (`completedAt`, `contextSnapshot`, `upstreamProvider`, `usage`, `cost`, `disabledFeatures`,
+ * `toolCallAbortMessages`, etc.). Also splits an inline trailing `<molt-nudge>` block on a
+ * `toolResult` into a separate tail fingerprint segment so LCP tracks the true cached prefix.
+ */
 export function computeOutboundFingerprints(
   messages: readonly AgentMessage[]
 ): { fingerprints: string[]; weights: number[] } {
-  const fingerprints: string[] = new Array(messages.length);
-  const weights: number[] = new Array(messages.length);
+  const fingerprints: string[] = [];
+  const weights: number[] = [];
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
-    fingerprints[i] = fnv1a32(JSON.stringify(m));
-    weights[i] = Math.max(1, estimateMessageTokens(m));
+    if (m.excludeFromContext === true) continue;
+
+    if (
+      m.role === "toolResult" &&
+      Array.isArray(m.content) &&
+      m.content.length >= 2
+    ) {
+      const lastBlock = m.content[m.content.length - 1];
+      if (
+        lastBlock &&
+        typeof lastBlock === "object" &&
+        lastBlock.type === "text" &&
+        typeof lastBlock.text === "string" &&
+        lastBlock.text.trimStart().startsWith("<molt-nudge>")
+      ) {
+        const baseContent = m.content.slice(0, -1);
+        fingerprints.push(fnv1a32(JSON.stringify(projectWireMessage(m, baseContent))));
+        weights.push(
+          Math.max(1, estimateMessageTokens({ ...m, content: baseContent }))
+        );
+        fingerprints.push(
+          fnv1a32(JSON.stringify({ inlineNudge: lastBlock.text }))
+        );
+        weights.push(Math.max(1, estimateTextTokens(lastBlock.text)));
+        continue;
+      }
+    }
+
+    fingerprints.push(fnv1a32(JSON.stringify(projectWireMessage(m))));
+    weights.push(Math.max(1, estimateMessageTokens(m)));
   }
   return { fingerprints, weights };
 }
@@ -40,13 +194,15 @@ export function computeWeightedLcpRatio(
 ): number {
   if (!prev) return 0;
   if (prev.systemPromptHash !== curr.systemPromptHash) return 0;
+
+  const overhead = Math.max(0, curr.overheadTokens ?? 0);
   if (curr.messageFingerprints.length === 0) return 1;
 
   const minLen = Math.min(
     prev.messageFingerprints.length,
     curr.messageFingerprints.length
   );
-  let matchedWeight = 0;
+  let matchedWeight = overhead;
   for (let i = 0; i < minLen; i++) {
     if (prev.messageFingerprints[i] === curr.messageFingerprints[i]) {
       matchedWeight += curr.messageTokenWeights[i]!;
@@ -54,7 +210,8 @@ export function computeWeightedLcpRatio(
       break;
     }
   }
-  const totalWeight = curr.messageTokenWeights.reduce((a, b) => a + b, 0);
+  const totalWeight =
+    overhead + curr.messageTokenWeights.reduce((a, b) => a + b, 0);
   if (totalWeight <= 0) return 1;
   return Math.min(1, Math.max(0, matchedWeight / totalWeight));
 }
@@ -75,6 +232,7 @@ export class CacheLedger {
   private pendingOutbound: OutboundSignature | null = null;
   private turnCounter = 0;
   private lastSystemPromptHash = "";
+  private lastSystemPromptTokens = 0;
 
   public reset(): void {
     this.turns = [];
@@ -93,10 +251,15 @@ export class CacheLedger {
         ? systemPrompt
         : "";
     this.lastSystemPromptHash = fnv1a32(text);
+    this.lastSystemPromptTokens = estimateTextTokens(text);
   }
 
   public getSystemPromptHash(): string {
     return this.lastSystemPromptHash;
+  }
+
+  public getEstimatedSystemPromptTokens(): number {
+    return this.lastSystemPromptTokens;
   }
 
   /**
@@ -105,13 +268,27 @@ export class CacheLedger {
   public recordOutboundContext(
     messages: readonly AgentMessage[],
     modelKey: string,
-    nowMs = Date.now()
+    nowMs = Date.now(),
+    opts?: {
+      transientTailTokens?: number;
+      overheadTokens?: number;
+    }
   ): { fingerprints: string[]; systemPromptHash: string } {
     const { fingerprints, weights } = computeOutboundFingerprints(messages);
+    const overheadTokens = Math.max(
+      0,
+      Math.round(opts?.overheadTokens ?? this.lastSystemPromptTokens)
+    );
+    const transientTailTokens = Math.max(
+      0,
+      Math.round(opts?.transientTailTokens ?? 0)
+    );
     this.pendingOutbound = {
       messageFingerprints: fingerprints,
       messageTokenWeights: weights,
       systemPromptHash: this.lastSystemPromptHash,
+      overheadTokens,
+      transientTailTokens,
       modelKey,
       sentAtMs: nowMs,
     };
@@ -257,12 +434,20 @@ export class CacheLedger {
     const prefixShifted =
       lcpRatio < 0.9 || (isImmediatePostMutation && lcpRatio < 1.0);
 
+    const prevTransientTailTokens = this.prevOutbound?.transientTailTokens ?? 0;
+    const prevStablePrompt =
+      prevTurn !== null
+        ? Math.max(0, prevTurn.promptTokens - prevTransientTailTokens)
+        : 0;
+
     if (prevTurn === null || prevTurn.modelKey !== modelKey) {
       modelSwitch = missed;
     } else {
+      // F3 Part 3: Deduct previous turn's transient tail tokens (nudge / active-tail compress carrier)
+      // from prevTurn.promptTokens so their removal is not misattributed to Upstream TTL.
       newContent = Math.min(
         missed,
-        Math.max(0, promptTokens - prevTurn.promptTokens)
+        Math.max(0, promptTokens - prevStablePrompt)
       );
       const rem = missed - newContent;
 
@@ -297,11 +482,21 @@ export class CacheLedger {
       }
     }
 
+    // F6: Retire cooling window early using prefix warm rate (cacheRead / min(prompt, prevStable))
+    // so reading a large new file on Turn +2 doesn't dilute hitRate below 85% and keep cooling open.
+    // Guard `prevStablePrompt > 0` so an overestimated transient tail never degenerates the denominator to 1.
+    const prefixWarmRate =
+      prevTurn !== null &&
+      prevTurn.modelKey === modelKey &&
+      prevStablePrompt > 0
+        ? cacheRead / Math.max(1, Math.min(promptTokens, prevStablePrompt))
+        : hitRate;
+    const isPrefixWarmed = hitRate >= 0.85 || prefixWarmRate >= 0.85;
+
     for (const f of postFolds) {
       const lastMut = this.lastMutationTurnByBlock.get(f.blockId) ?? f.foldTurnSeq;
       if (lastMut < turnSeq && f.coolingTurnsRemaining > 0) {
-        // Retire cooling window early once post-fold/post-rewrite prefix has warmed back up (hitRate >= 85%)
-        if (hitRate >= 0.85) {
+        if (isPrefixWarmed) {
           f.coolingTurnsRemaining = 0;
         } else {
           f.coolingTurnsRemaining -= 1;
@@ -335,26 +530,35 @@ export class CacheLedger {
 
     for (const rc of activeRewriteCoolings) {
       rc.seenPostMutationTurn = true;
-      if (hitRate >= 0.85) {
+      if (isPrefixWarmed) {
         rc.coolingTurnsRemaining = 0;
       } else {
         rc.coolingTurnsRemaining -= 1;
       }
     }
 
+    // F5: Only flag genuine cache anomalies (ignore normal large file reads with tiny 30-250 tok
+    // block-alignment remainders; require ttlOrExternal >= max(1500, missed * 0.25) for TTL).
     let anomalyReason: string | undefined;
     if (hitRate < 0.85 && missed >= 5_000) {
-      if (modelSwitch > 0) {
-        anomalyReason = prevTurn === null ? "Cold Start" : `Model Switch (${prevTurn.modelKey} -> ${modelKey})`;
-      } else if (foldRepay > 0) {
+      const nonNewMissed = foldRepay + ttlOrExternal + modelSwitch;
+      if (nonNewMissed < Math.max(2_000, missed * 0.25)) {
+        anomalyReason = undefined;
+      } else if (modelSwitch > 0) {
+        anomalyReason =
+          prevTurn === null
+            ? "Cold Start"
+            : `Model Switch (${prevTurn.modelKey} -> ${modelKey})`;
+      } else if (
+        foldRepay >= Math.max(1_500, missed * 0.25) ||
+        (foldRepay > 0 && foldRepay >= ttlOrExternal)
+      ) {
         anomalyReason = `Fold Re-pay (LCP ${(lcpRatio * 100).toFixed(0)}%)`;
-      } else if (ttlOrExternal > 0) {
+      } else if (ttlOrExternal >= Math.max(1_500, missed * 0.25)) {
         anomalyReason =
           idleMinutes >= 1
             ? `Upstream TTL / Host Prune (idle ${idleMinutes.toFixed(1)}m)`
             : `Upstream TTL / Host Prune (LCP ${(lcpRatio * 100).toFixed(0)}%)`;
-      } else {
-        anomalyReason = "Large New Content";
       }
     }
 

@@ -18,7 +18,9 @@ import {
   buildToolTurnGroups,
   computeProtectionZone,
   formatBlockId,
+  getBlockCurrentTurnMutationState,
   getElidedCarrierNodeIndices,
+  getLastHumanUserBranchIndex,
   isRangeBlockedByFailureGuard,
   replayBranchState,
   resolveSafeFoldRange,
@@ -57,33 +59,114 @@ export interface ParsedCompressSection {
 }
 
 const RANGE_HEADER_RE =
-  /^(?:##?\s*)?(?:\[)?(m\d+|b\d+)\.\.(m\d+|b\d+)(?:\])?(?:\s+(.*))?$/i;
+  /^(?:([-*]\s+))?(?:#{1,6}\s*)?(?:\[)?(m\d+|b\d+)(?:\])?\.\.(?:\[)?(m\d+|b\d+)(?:\])?(?:(?::\s*|\s+)(.*))?$/i;
 const SINGLE_B_FIRST_LINE_RE =
-  /^(?:##?\s*)?(?:rewrite\s+)?(?:\[)?(b\d+)(?:\])?(?:\s+(.*))?$/i;
+  /^(?:[-*]\s+)?(?:#{1,6}\s*)?(?:rewrite\s+)?(?:\[)?(b\d+)(?:\])?(?:(?::\s*|\s+)(.*))?$/i;
 const SINGLE_B_SUBSEQUENT_RE =
-  /^(?:(##?\s*)|(rewrite\s+))?(?:\[)?(b\d+)(?:\])?(?:\s+(.*))?$/i;
+  /^(?:(#{1,6}\s*)|(rewrite\s+))?(?:\[)?(b\d+)(?:\])?(?:(:)\s*(.*)|\s+(.*))?$/i;
 const SENTENCE_END_RE = /[.!?。！？]$/;
+
+function findMatchingBracketEnd(text: string): number {
+  if (!text.startsWith("[")) return -1;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function stripOuterCodeFence(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, "\n").trim();
+  const lines = normalized.split("\n");
+  if (
+    lines.length >= 2 &&
+    /^```[a-zA-Z0-9_-]*[ \t]*$/.test(lines[0]!) &&
+    /^```[ \t]*$/.test(lines[lines.length - 1]!)
+  ) {
+    let innerFenceCount = 0;
+    for (let i = 1; i < lines.length - 1; i++) {
+      if (/^```/.test(lines[i]!.trim())) {
+        innerFenceCount += 1;
+      }
+    }
+    if (innerFenceCount % 2 === 0) {
+      return lines.slice(1, -1).join("\n").trim();
+    }
+  }
+  return normalized;
+}
+
+function splitTopicAndInlineBody(
+  rest: string | undefined
+): { topic?: string; inlineBody?: string } {
+  if (!rest) return {};
+  const trimmed = rest.trim();
+  if (!trimmed) return {};
+
+  // F7: Support single-line `m0002..m0021 [topic] <summary text...>` (and `b1 [topic] <summary...>`):
+  // match outer `[...]` by bracket depth so nested brackets like `[Phase 1 [T1] audit]` stay intact,
+  // and split trailing text after the outer `]` as the first body line.
+  if (trimmed.startsWith("[")) {
+    const closeIdx = findMatchingBracketEnd(trimmed);
+    if (closeIdx > 0) {
+      const topicRaw = trimmed.slice(1, closeIdx).trim();
+      const after = trimmed.slice(closeIdx + 1).trim();
+      const cleanedAfter = after.replace(/^[:\-–—]\s*/, "").trim();
+      return {
+        topic: topicRaw.length > 0 ? topicRaw : undefined,
+        inlineBody: cleanedAfter.length > 0 ? cleanedAfter : undefined,
+      };
+    }
+  }
+
+  return { topic: normalizeTopic(trimmed) };
+}
 
 function parseSubsequentSingleBHeader(
   trimmed: string
-): { bid: string; topic?: string } | null {
+): { bid: string; topic?: string; inlineBody?: string } | null {
   const m = SINGLE_B_SUBSEQUENT_RE.exec(trimmed);
   if (!m) return null;
   const hasExplicitPrefix = Boolean(m[1] || m[2]);
   const bid = m[3]!.toLowerCase();
-  const rest = m[4]?.trim() ?? "";
+  const hasColonSep = Boolean(m[4]);
+  const rest = (m[5] ?? m[6] ?? "").trim();
 
-  // Bare `bN` or explicit `rewrite bN ...` / `## bN ...`
-  if (!rest || hasExplicitPrefix) {
-    return { bid, topic: normalizeTopic(rest) };
+  // Explicit `### bN ...` or `rewrite bN ...` always starts a new single_b section (supports inline body)
+  if (hasExplicitPrefix) {
+    const { topic, inlineBody } = splitTopicAndInlineBody(rest);
+    return { bid, topic, inlineBody };
   }
-  // Bracketed topic `bN [topic]`
-  if (rest.startsWith("[") && rest.endsWith("]") && rest.indexOf("]") === rest.length - 1) {
-    return { bid, topic: normalizeTopic(rest) };
+  // Never split prose/list labels like `b1: Auth OAuth2...` or `b1:` without explicit prefix
+  if (hasColonSep) {
+    return null;
+  }
+  // Bare `bN` on its own line
+  if (!rest) {
+    return { bid };
+  }
+  // Bracketed topic `bN [topic]` ONLY when closing `]` is at line end (avoids prose like `b1 [alpha] already recorded...` or `b1 [T1]: ...`)
+  if (rest.startsWith("[")) {
+    const closeIdx = findMatchingBracketEnd(rest);
+    if (closeIdx > 0 && closeIdx === rest.length - 1) {
+      const topicRaw = rest.slice(1, closeIdx).trim();
+      return { bid, topic: topicRaw.length > 0 ? topicRaw : undefined };
+    }
+    return null;
   }
   // Short non-sentence topic after blank line/divider (e.g. `b1 topic-v1`, `b2 Auth update`)
-  // Avoids splitting prose sentences like "b1 was discussed in passing here."
-  if (rest.length <= 60 && !SENTENCE_END_RE.test(rest)) {
+  // Avoids splitting prose sentences like "b1 was discussed in passing here." or dash/colon list items
+  if (
+    !/^[:\-–—]/.test(rest) &&
+    rest.length <= 60 &&
+    !SENTENCE_END_RE.test(rest)
+  ) {
     return { bid, topic: normalizeTopic(rest) };
   }
   return null;
@@ -92,7 +175,10 @@ function parseSubsequentSingleBHeader(
 function normalizeTopic(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   let cleaned = raw.trim();
-  if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
+  if (
+    cleaned.startsWith("[") &&
+    findMatchingBracketEnd(cleaned) === cleaned.length - 1
+  ) {
     cleaned = cleaned.slice(1, -1).trim();
   }
   if (cleaned.startsWith(":") || cleaned.startsWith("-")) {
@@ -161,14 +247,14 @@ function tryParseJsonSections(raw: string): ParsedCompressSection[] | null {
 
     const rm = RANGE_HEADER_RE.exec(target);
     if (rm) {
-      const startToken = rm[1]!.toLowerCase();
-      const endToken = rm[2]!.toLowerCase();
+      const startToken = rm[2]!.toLowerCase();
+      const endToken = rm[3]!.toLowerCase();
       sections.push({
         rawHeader: target,
         kind: classifyRangeTokens(startToken, endToken),
         startToken,
         endToken,
-        topic: topic ?? normalizeTopic(rm[3]),
+        topic: topic ?? normalizeTopic(rm[4]),
         summary,
       });
       continue;
@@ -205,12 +291,17 @@ export function parseCompressContent(content: string): {
     return { sections: [], error: "compress content must be a non-empty string." };
   }
 
-  const jsonSections = tryParseJsonSections(content);
+  const unwrapped = stripOuterCodeFence(content);
+  if (unwrapped.length === 0) {
+    return { sections: [], error: "compress content must be a non-empty string." };
+  }
+
+  const jsonSections = tryParseJsonSections(unwrapped);
   if (jsonSections) {
     return { sections: jsonSections };
   }
 
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const lines = unwrapped.split("\n");
   const sections: ParsedCompressSection[] = [];
   let current: {
     rawHeader: string;
@@ -222,6 +313,7 @@ export function parseCompressContent(content: string): {
   } | null = null;
 
   let prevLineBlankOrDivider = true;
+  let openFenceLen = 0;
 
   const flush = (): void => {
     if (!current) return;
@@ -234,10 +326,35 @@ export function parseCompressContent(content: string): {
       summary: current.bodyLines.join("\n").trim(),
     });
     current = null;
+    openFenceLen = 0;
   };
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
+
+    // Protect embedded markdown code blocks inside a section summary from false header/divider splits
+    if (current !== null) {
+      const fenceMatch = /^(`{3,})/.exec(trimmed);
+      if (openFenceLen > 0) {
+        current.bodyLines.push(rawLine);
+        prevLineBlankOrDivider = false;
+        if (
+          fenceMatch &&
+          fenceMatch[1]!.length >= openFenceLen &&
+          /^`+[ \t]*$/.test(trimmed)
+        ) {
+          openFenceLen = 0;
+        }
+        continue;
+      }
+      if (fenceMatch) {
+        openFenceLen = fenceMatch[1]!.length;
+        current.bodyLines.push(rawLine);
+        prevLineBlankOrDivider = false;
+        continue;
+      }
+    }
+
     if (trimmed === "" || trimmed === "---") {
       if (current && trimmed === "") {
         current.bodyLines.push("");
@@ -249,19 +366,26 @@ export function parseCompressContent(content: string): {
     // Check unambiguous range header (mXXXX..mYYYY or bN..bM or mixed)
     const rangeMatch = RANGE_HEADER_RE.exec(trimmed);
     if (rangeMatch) {
-      flush();
-      const startToken = rangeMatch[1]!.toLowerCase();
-      const endToken = rangeMatch[2]!.toLowerCase();
-      current = {
-        rawHeader: trimmed,
-        kind: classifyRangeTokens(startToken, endToken),
-        startToken,
-        endToken,
-        topic: normalizeTopic(rangeMatch[3]),
-        bodyLines: [],
-      };
-      prevLineBlankOrDivider = false;
-      continue;
+      const hasListBullet = Boolean(rangeMatch[1]);
+      // Only allow leading `- ` / `* ` list bullets on the very first header (`current === null`);
+      // inside a summary body, markdown list bullets like `- m0002..m0010: ...` or `- m0002..m0010 [settled]: ...`
+      // are summary content and MUST NOT split a new section.
+      if (!hasListBullet || current === null) {
+        flush();
+        const startToken = rangeMatch[2]!.toLowerCase();
+        const endToken = rangeMatch[3]!.toLowerCase();
+        const { topic, inlineBody } = splitTopicAndInlineBody(rangeMatch[4]);
+        current = {
+          rawHeader: trimmed,
+          kind: classifyRangeTokens(startToken, endToken),
+          startToken,
+          endToken,
+          topic,
+          bodyLines: inlineBody ? [inlineBody] : [],
+        };
+        prevLineBlankOrDivider = false;
+        continue;
+      }
     }
 
     // Check single-block rewrite header (bN [topic] or rewrite bN [topic])
@@ -269,13 +393,14 @@ export function parseCompressContent(content: string): {
       const firstMatch = SINGLE_B_FIRST_LINE_RE.exec(trimmed);
       if (firstMatch) {
         const bid = firstMatch[1]!.toLowerCase();
+        const { topic, inlineBody } = splitTopicAndInlineBody(firstMatch[2]);
         current = {
           rawHeader: trimmed,
           kind: "single_b",
           startToken: bid,
           endToken: bid,
-          topic: normalizeTopic(firstMatch[2]),
-          bodyLines: [],
+          topic,
+          bodyLines: inlineBody ? [inlineBody] : [],
         };
         prevLineBlankOrDivider = false;
         continue;
@@ -296,7 +421,7 @@ export function parseCompressContent(content: string): {
           startToken: subMatch.bid,
           endToken: subMatch.bid,
           topic: subMatch.topic,
-          bodyLines: [],
+          bodyLines: subMatch.inlineBody ? [subMatch.inlineBody] : [],
         };
         prevLineBlankOrDivider = false;
         continue;
@@ -451,6 +576,20 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
         branchState.consumedCompressCallIds,
         resultByCallId
       );
+      const lastHumanUserBranchIdx = getLastHumanUserBranchIndex(postResetBranch);
+
+      const alreadyFoldedNotice = (blockId: string): ToolExecuteResult => ({
+        content: [
+          {
+            type: "text",
+            text: `[Already folded in ${blockId} in this turn — do NOT call compress again; proceed directly with the user's task.]`,
+          },
+        ],
+        details: {
+          alreadyFolded: true,
+          blockId,
+        },
+      });
 
       // Map ref -> index in activeNodes
       const activeIdxByRef = new Map<string, number>();
@@ -494,6 +633,17 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
       const plannedRewrites: PlannedRewrite[] = [];
       const rewrittenBlockIds = new Set<string>();
       const distilledBlockIds = new Set<string>();
+      const alreadyFoldedBlocks: string[] = [];
+      const alreadyFoldedSet = new Set<string>();
+      let alreadyFoldedSectionCount = 0;
+
+      const recordAlreadyFolded = (blockId: string): void => {
+        if (!alreadyFoldedSet.has(blockId)) {
+          alreadyFoldedSet.add(blockId);
+          alreadyFoldedBlocks.push(blockId);
+        }
+        alreadyFoldedSectionCount += 1;
+      };
 
       const planRewrite = (
         targetBlock: LiveFoldBlock,
@@ -591,6 +741,20 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
               `Block "${sec.startToken}" does not exist or is not currently active.`
             );
           }
+          // F1 Part 3: Same-turn repeat-rewrite guard (unless decompressed in between)
+          const mutState = getBlockCurrentTurnMutationState(
+            targetBlock,
+            postResetBranch,
+            lastHumanUserBranchIdx,
+            branchState.blocks
+          );
+          if (
+            mutState.createdSinceDecompress ||
+            mutState.rewritesSinceDecompress >= 1
+          ) {
+            recordAlreadyFolded(targetBlock.blockId);
+            continue;
+          }
           const rwErr = planRewrite(targetBlock, sec.summary, sec.topic);
           if (rwErr) return fail(rwErr);
           continue;
@@ -613,13 +777,26 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
             );
           }
 
-          // Exact match of a single active block's startRef..endRef -> auto-convert to in-place rewrite!
+          // Exact match of a single active block's startRef..endRef -> guard same-turn spin or auto-convert to rewrite
           const exactActiveMatch = branchState.activeBlocks.find(
             (b) =>
               b.startRef.toLowerCase() === sec.startToken &&
               b.endRef.toLowerCase() === sec.endToken
           );
           if (exactActiveMatch) {
+            const mutState = getBlockCurrentTurnMutationState(
+              exactActiveMatch,
+              postResetBranch,
+              lastHumanUserBranchIdx,
+              branchState.blocks
+            );
+            if (
+              mutState.createdSinceDecompress ||
+              mutState.rewritesSinceDecompress >= 1
+            ) {
+              recordAlreadyFolded(exactActiveMatch.blockId);
+              continue;
+            }
             const rwErr = planRewrite(exactActiveMatch, sec.summary, sec.topic);
             if (rwErr) return fail(rwErr);
             continue;
@@ -656,7 +833,7 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
           }
 
           // Item 4: If partial cut into an active block expanded to exactly that single active block,
-          // convert cleanly into an in-place rewrite instead of replacing/downgrading it!
+          // guard same-turn spin or convert cleanly into an in-place rewrite instead of replacing/downgrading it!
           if (enclosedBlocks.length === 1) {
             const single = enclosedBlocks[0]!;
             const singleSpan = spanByBlockId.get(single.blockId);
@@ -665,6 +842,19 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
               singleSpan.startIdx === validated.startIdx &&
               singleSpan.endIdx === validated.endIdx
             ) {
+              const mutState = getBlockCurrentTurnMutationState(
+                single,
+                postResetBranch,
+                lastHumanUserBranchIdx,
+                branchState.blocks
+              );
+              if (
+                mutState.createdSinceDecompress ||
+                mutState.rewritesSinceDecompress >= 1
+              ) {
+                recordAlreadyFolded(single.blockId);
+                continue;
+              }
               const rwErr = planRewrite(single, sec.summary, sec.topic);
               if (rwErr) return fail(rwErr);
               continue;
@@ -914,6 +1104,19 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
         }
       }
 
+      // F1 / A4: Only return non-fatal alreadyFoldedNotice when EVERY section in the batch hit
+      // an already-folded block in this turn; if mixed with new valid range(s), reject explicitly
+      // so the new range(s) are never silently dropped.
+      if (alreadyFoldedSectionCount > 0) {
+        const blockList = alreadyFoldedBlocks.join(", ");
+        if (alreadyFoldedSectionCount === sections.length) {
+          return alreadyFoldedNotice(blockList);
+        }
+        return fail(
+          `Batch contains block(s) already folded/rewritten in this turn (${blockList}) alongside new range(s). Remove ${blockList} and resubmit only the remaining new range(s).`
+        );
+      }
+
       // M5: Post-closure pairwise strict disjointness check across all planned new blocks
       const sortedPlanned = [...plannedBlocks].sort(
         (a, b) => a.startIdx - b.startIdx
@@ -1087,7 +1290,7 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
         content: [
           {
             type: "text",
-            text: `[${receiptParts.join("; ")}. Continue the user's current task.]`,
+            text: `[${receiptParts.join("; ")}. Do NOT call compress again. Continue the user's current task.]`,
           },
         ],
         details: {

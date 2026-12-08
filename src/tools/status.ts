@@ -1,7 +1,13 @@
 import { extractBranchNodes } from "../branch-align.ts";
 import { computeEffectiveThresholds } from "../config.ts";
-import type { EconomicsEngine } from "../economics.ts";
 import {
+  type EconomicsEngine,
+  extractPricingMultipliers,
+  toGatePricing,
+} from "../economics.ts";
+import { renderFoldBlockText } from "../fold-view.ts";
+import {
+  buildBlockSpanMap,
   buildToolTurnGroups,
   computeProtectionZone,
   computeT1CandidateRanges,
@@ -14,6 +20,8 @@ import {
   formatTokens,
 } from "../tokens.ts";
 import type {
+  AgentMessage,
+  AlignmentResult,
   ExtensionAPI,
   ExtensionContext,
   MoltConfig,
@@ -26,10 +34,12 @@ export function formatMoltStatusReport(params: {
   config: MoltConfig;
   economics: EconomicsEngine;
   scope: "all" | "uncompressed" | "blocks";
+  includeNudgeGate?: boolean;
 }): string {
-  const { ctx, config, economics, scope } = params;
+  const { ctx, config, economics, scope, includeNudgeGate = false } = params;
   const branch = ctx.sessionManager.getBranch();
-  const { postResetBranch, activeNodes } = extractBranchNodes(branch);
+  const extracted = extractBranchNodes(branch);
+  const { postResetBranch, activeNodes } = extracted;
   const branchState = replayBranchState(postResetBranch, activeNodes, config);
   const thresholds = computeEffectiveThresholds(config, ctx.model?.contextWindow);
   const protection = computeProtectionZone(
@@ -79,6 +89,107 @@ export function formatMoltStatusReport(params: {
     lines.push(
       `Watermark: ~${formatTokens(economics.lastKnownPromptTokens)} tok (window ${formatTokens(thresholds.contextWindow)}, growth ref ${formatTokens(economics.lastNudgeRefTokens)})`
     );
+  }
+
+  // F9 Part 1: Human `/molt status` Nudge Gate diagnostic (read-only dryRun, zero `%`)
+  if (includeNudgeGate) {
+    const { spanByBlockId, blockByNodeIndex } = buildBlockSpanMap(
+      activeNodes,
+      branchState.activeBlocks
+    );
+    const renderedMessages: AgentMessage[] = [];
+    const unfoldedPrunedIds = new Set<string>();
+    let rIdx = 0;
+    while (rIdx < activeNodes.length) {
+      if (elidedIndices.has(rIdx)) {
+        rIdx += 1;
+        continue;
+      }
+      const block = blockByNodeIndex.get(rIdx);
+      if (block) {
+        const sp = spanByBlockId.get(block.blockId);
+        renderedMessages.push({
+          role: "user",
+          attribution: "agent",
+          synthetic: true,
+          timestamp: block.createdAt,
+          content: [{ type: "text", text: renderFoldBlockText(block) }],
+        });
+        rIdx = sp ? sp.endIdx + 1 : rIdx + 1;
+        continue;
+      }
+      const node = activeNodes[rIdx]!;
+      renderedMessages.push(node.message);
+      if (node.message.prunedAt !== undefined) {
+        unfoldedPrunedIds.add(node.entryId);
+      }
+      rIdx += 1;
+    }
+
+    const syntheticAlignment: AlignmentResult = {
+      isLiveSteering: false,
+      postResetBranch: extracted.postResetBranch,
+      allNodes: extracted.allNodes,
+      activeNodes: extracted.activeNodes,
+      compactionFirstKeptIndex: extracted.compactionFirstKeptIndex,
+      slots: [],
+      nodeByEntryId: extracted.nodeByEntryId,
+      nodeByRef: extracted.nodeByRef,
+    };
+    const modelKey = `${ctx.model?.provider ?? "unknown"}/${ctx.model?.id ?? "unknown"}`;
+    const gateDecision = economics.evaluateNudge({
+      alignment: syntheticAlignment,
+      renderedMessages,
+      unfoldedPrunedIds,
+      branchState,
+      config,
+      model: ctx.model,
+      modelKey,
+      dryRun: true,
+    });
+
+    const gatePricing = toGatePricing(
+      extractPricingMultipliers(ctx.model),
+      config
+    );
+    const formatNStar = (v: number | undefined): string =>
+      v === undefined ? "n/a" : Number.isFinite(v) ? v.toFixed(1) : "inf";
+    const maxForMode =
+      gateDecision.mode === "pressure" ||
+      gateDecision.reason === "pressure_breakeven_blocked"
+        ? config.maxBreakevenTurnsPressure
+        : gateDecision.primaryTier === 2 || gateDecision.primaryTier === 3
+          ? config.maxBreakevenTurnsHighTier
+          : config.maxBreakevenTurnsNormal;
+    const activeNStar =
+      gateDecision.primaryTier === 2 || gateDecision.primaryTier === 3
+        ? gateDecision.distillationCandidates[0]?.breakevenTurns ??
+          gateDecision.t1Breakeven
+        : gateDecision.t1Breakeven;
+
+    const isBreakevenExempt =
+      gateDecision.mode === "emergency" ||
+      gateDecision.mode === "escalation" ||
+      gateDecision.mode === "stall" ||
+      gateDecision.reason === "pressure_t2_fallback" ||
+      gateDecision.reason === "pressure_t3_fallback";
+
+    if (gateDecision.shouldNudge) {
+      const nStarSegment = isBreakevenExempt
+        ? `n*_gate=${formatNStar(activeNStar)} (exempt)`
+        : `n*_gate=${formatNStar(activeNStar)} <= max ${maxForMode.toFixed(1)}`;
+      lines.push(
+        `Nudge Gate: ready (${gateDecision.reason}, mode=${gateDecision.mode ?? "normal"}, ${nStarSegment}, r_gate=${gatePricing.r.toFixed(2)})`
+      );
+    } else {
+      const nStarPart =
+        activeNStar !== undefined
+          ? `, n*_gate=${formatNStar(activeNStar)} (max ${maxForMode.toFixed(1)})`
+          : ", n*_gate=n/a";
+      lines.push(
+        `Nudge Gate: blocked (${gateDecision.reason}${nStarPart}, r_gate=${gatePricing.r.toFixed(2)})`
+      );
+    }
   }
 
   if (scope === "all" || scope === "blocks") {

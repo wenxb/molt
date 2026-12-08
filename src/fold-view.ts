@@ -1,6 +1,16 @@
-import { getPureCompressCarrierCallId } from "./state.ts";
+import { isHumanUserMessage } from "./branch-align.ts";
+import {
+  cloneWithoutSymbols,
+  getConsumedCompressCallId,
+  getPureCompressCallId,
+  getPureCompressCarrierCallId,
+} from "./state.ts";
 import { stampMessageInPlace } from "./stamping.ts";
-import { formatOccurredRange, formatTokens } from "./tokens.ts";
+import {
+  estimateMessageTokens,
+  formatOccurredRange,
+  formatTokens,
+} from "./tokens.ts";
 import type {
   AgentMessage,
   AlignmentResult,
@@ -98,6 +108,8 @@ export interface FoldViewResult {
   messages: AgentMessage[];
   foldedBlockIds: string[];
   elidedCarrierCallIds: string[];
+  retainedCarrierCallIds: string[];
+  retainedTailCarrierTokens: number;
   unfoldedPrunedEntryIds: Set<string>;
   pairingFallbackTriggered: boolean;
 }
@@ -201,8 +213,13 @@ export function buildFoldedView(
     }
   }
 
-  // Step 3: Elide whitelisted pure `compress` carrier pairs (H1 & M2)
+  // Step 3: Elide settled pure `compress` carrier pairs (H1 & M2), co-elide
+  // resolved preceding failed compress attempts `(A_err, TR_err)` (F1), and
+  // retain active-tail `(A_ok, TR_ok)` for one turn cloned without `ZYt` (F1).
   const elidedCarrierCallIds: string[] = [];
+  const retainedCarrierCallIds: string[] = [];
+  const retainedOrigIndices = new Set<number>();
+
   if (branchState.consumedCompressCallIds.size > 0) {
     const survivingIndices: number[] = [];
     for (let i = 0; i < msgCount; i++) {
@@ -218,21 +235,107 @@ export function buildFoldedView(
       }
     }
 
+    // Check whether a non-compress assistant reply, shell execution, or new human user
+    // message exists after `resPos` (meaning the model has already seen `TR_ok`).
+    const hasSettlingMessageAfter = (resPos: number): boolean => {
+      for (let k = resPos + 1; k < survivingIndices.length; k++) {
+        const m = eventMessages[survivingIndices[k]!]!;
+        if (m.excludeFromContext === true) continue;
+        if (isHumanUserMessage(m)) return true;
+        if (m.role === "bashExecution" || m.role === "pythonExecution") {
+          return true;
+        }
+        if (
+          m.role === "assistant" &&
+          m.stopReason !== "error" &&
+          m.stopReason !== "aborted" &&
+          getPureCompressCallId(m) === null
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     const elidedPos = new Set<number>();
     for (let pos = 0; pos < survivingIndices.length; pos++) {
       const origIdx = survivingIndices[pos]!;
       if (foldedAnchorIndices.has(origIdx)) continue;
       const msg = eventMessages[origIdx]!;
-      const callId = getPureCompressCarrierCallId(
+
+      const consumedCallId = getConsumedCompressCallId(
         msg,
         branchState.consumedCompressCallIds
       );
-      if (!callId) continue;
+      if (!consumedCallId) continue;
 
-      const resPos = survivingToolResultPos.get(callId);
+      const resPos = survivingToolResultPos.get(consumedCallId);
       if (resPos === undefined || resPos <= pos) continue;
-      const resMsg = eventMessages[survivingIndices[resPos]!]!;
+      const resOrigIdx = survivingIndices[resPos]!;
+      const resMsg = eventMessages[resOrigIdx]!;
       if (resMsg.isError === true) continue;
+
+      // F1 Part 2: Immediately co-elide any failed pure compress attempts `(A_err, TR_err)`
+      // sitting directly before this succeeded compress in the same turn retry chain.
+      let k = pos - 1;
+      while (k >= 0) {
+        const kOrigIdx = survivingIndices[k]!;
+        if (
+          elidedPos.has(k) ||
+          eventMessages[kOrigIdx]?.excludeFromContext === true
+        ) {
+          k -= 1;
+          continue;
+        }
+        if (foldedAnchorIndices.has(kOrigIdx)) break;
+        const trMsg = eventMessages[kOrigIdx]!;
+        if (
+          trMsg.role === "toolResult" &&
+          trMsg.isError === true &&
+          typeof trMsg.toolCallId === "string" &&
+          trMsg.toolCallId.length > 0
+        ) {
+          let aPos = k - 1;
+          while (
+            aPos >= 0 &&
+            (elidedPos.has(aPos) ||
+              eventMessages[survivingIndices[aPos]!]?.excludeFromContext === true)
+          ) {
+            aPos -= 1;
+          }
+          if (aPos >= 0 && !foldedAnchorIndices.has(survivingIndices[aPos]!)) {
+            const aOrigIdx = survivingIndices[aPos]!;
+            const errCallId = getPureCompressCallId(eventMessages[aOrigIdx]!);
+            if (errCallId !== null && errCallId === trMsg.toolCallId) {
+              elidedPos.add(aPos);
+              elidedPos.add(k);
+              removed[aOrigIdx] = 1;
+              removed[kOrigIdx] = 1;
+              elidedCarrierCallIds.push(errCallId);
+              k = aPos - 1;
+              continue;
+            }
+          }
+        }
+        break;
+      }
+
+      // Only pure standalone compress carriers may be elided / tail-cloned (M2 whitelist)
+      const pureCallId = getPureCompressCarrierCallId(
+        msg,
+        branchState.consumedCompressCallIds
+      );
+      if (!pureCallId) continue;
+
+      // F1 Part 1: If no settling message (non-compress assistant or new human user)
+      // follows `TR_ok`, retain `(A_ok, TR_ok)` for this single active turn and clone
+      // both without `ZYt` so Anthropic places `cache_control` right before `A_ok`.
+      if (!hasSettlingMessageAfter(resPos)) {
+        retainedOrigIndices.add(origIdx);
+        retainedOrigIndices.add(resOrigIdx);
+        retainedCarrierCallIds.push(pureCallId);
+        continue;
+      }
 
       // M2 tail assistant guard:
       // Check if eliding (pos, resPos) would leave the last surviving non-excluded message as role==="assistant"
@@ -260,22 +363,33 @@ export function buildFoldedView(
         lastRemainingPos >= 0 &&
         eventMessages[survivingIndices[lastRemainingPos]!]?.role === "assistant"
       ) {
-        continue; // Keep carrier pair to avoid dangling trailing assistant
+        retainedOrigIndices.add(origIdx);
+        retainedOrigIndices.add(resOrigIdx);
+        retainedCarrierCallIds.push(pureCallId);
+        continue;
       }
 
       elidedPos.add(pos);
       elidedPos.add(resPos);
       removed[origIdx] = 1;
-      removed[survivingIndices[resPos]!] = 1;
-      elidedCarrierCallIds.push(callId);
+      removed[resOrigIdx] = 1;
+      elidedCarrierCallIds.push(pureCallId);
     }
   }
 
   // Step 4: Build resulting message array preserving exact object references (and ZYt Symbols)
+  // except active-tail retained compress carriers which are cloned without Symbols (perCallContext=true).
+  let retainedTailCarrierTokens = 0;
   const result: AgentMessage[] = [];
   for (let i = 0; i < msgCount; i++) {
     if (removed[i] === 0) {
-      result.push(eventMessages[i]!);
+      const m = eventMessages[i]!;
+      if (retainedOrigIndices.has(i)) {
+        retainedTailCarrierTokens += estimateMessageTokens(m);
+        result.push(cloneWithoutSymbols(m));
+      } else {
+        result.push(m);
+      }
     }
   }
 
@@ -303,6 +417,8 @@ export function buildFoldedView(
           messages: noElisionResult,
           foldedBlockIds,
           elidedCarrierCallIds: [],
+          retainedCarrierCallIds: [],
+          retainedTailCarrierTokens: 0,
           unfoldedPrunedEntryIds,
           pairingFallbackTriggered: true,
         };
@@ -312,6 +428,8 @@ export function buildFoldedView(
       messages: result,
       foldedBlockIds,
       elidedCarrierCallIds,
+      retainedCarrierCallIds,
+      retainedTailCarrierTokens,
       unfoldedPrunedEntryIds,
       pairingFallbackTriggered: true,
     };
@@ -321,6 +439,8 @@ export function buildFoldedView(
     messages: result,
     foldedBlockIds,
     elidedCarrierCallIds,
+    retainedCarrierCallIds,
+    retainedTailCarrierTokens,
     unfoldedPrunedEntryIds,
     pairingFallbackTriggered: false,
   };

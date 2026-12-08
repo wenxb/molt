@@ -111,6 +111,7 @@ function findNudgeInRequest(req: RecordedRequest): { index: number; text: string
   const items = inspectWireMessages(req);
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]!;
+    if (item.role === "system" || item.role === "developer") continue;
     if (item.text.includes("<molt-nudge>")) {
       return { index: item.index, text: item.text };
     }
@@ -706,6 +707,15 @@ describe("molt real omp v19.4.8 E2E & Prompt Cache verification suite", () => {
           expect(b2In1).not.toBeNull();
           expect(b1In1!.text).toContain("Occurred:");
           expect(b2In1!.text).toContain("Occurred:");
+          // F1: Active-tail `(A_ok, TR_ok)` is retained for THIS single turn so model sees the receipt,
+          // with ZYt stripped so Anthropic puts cache_control strictly BEFORE A_ok (not on A_ok / TR_ok)!
+          const msgs1 = extractWireMessages(postFoldReq1);
+          const raw1 = JSON.stringify(msgs1);
+          expect(raw1).toContain("toolu_batch_t1_fold");
+          const bp1 = findAnthropicCacheControlIndices(postFoldReq1);
+          expect(bp1.messageBreakpointIndices).not.toContain(msgs1.length - 1);
+          expect(bp1.messageBreakpointIndices).not.toContain(msgs1.length - 2);
+          expect(bp1.messageBreakpointIndices).toContain(msgs1.length - 3);
           // Prefix before b1 (pinned first human user m0001) is 100% byte-identical!
           assertPrefixByteIdentical(preFoldReq, postFoldReq1, b1In1!.index, {
             label: "T4 prefix-before-b1",
@@ -718,6 +728,12 @@ describe("molt real omp v19.4.8 E2E & Prompt Cache verification suite", () => {
           });
           await session.prompt("Turn +2: continue work");
           const postFoldReq2 = mockServer.requests.at(-1)!;
+
+          // F1 prefix-cache proof: after eliding `(A_ok, TR_ok)` on Turn +2, the ENTIRE prefix
+          // up to right before `A_ok` (`msgs1.length - 2` messages) is 100% byte-identical to Turn +1!
+          assertPrefixByteIdentical(postFoldReq1, postFoldReq2, msgs1.length - 2, {
+            label: "T4 postFoldReq1->postFoldReq2-prefix-before-carrier",
+          });
 
           mockServer.enqueue({
             text: "Turn +3 post-fold reply.",
@@ -3050,5 +3066,210 @@ describe("molt real omp v19.4.8 E2E & Prompt Cache verification suite", () => {
       );
     },
     45_000
+  );
+
+  // ==========================================================================
+  // Test #17: Live-Fix E2E Regressions (F1 retry co-elision & same-turn guard,
+  //           F3 openai-completions inline toolResult nudge, F7 single-line
+  //           compress, F8 local:// mediaRef, F9 /molt status Nudge Gate)
+  // ==========================================================================
+  test(
+    "#17: F1 retry co-elision & same-turn guard, F3 inline toolResult nudge, F7 single-line, F8 local://, F9 Nudge Gate",
+    async () => {
+      // Part A: F1 failed-retry co-elision + same-turn guard + F7 single-line + F8 local://
+      await withSession(
+        {
+          model: "mock-openai/mock-gpt-vision",
+          moltEnvConfig: {
+            nudgeGrowthTokens: 50_000,
+            preserveRecentMessages: 1,
+            preserveRecentTokens: 10,
+          },
+          workFiles: {
+            "img-note.txt":
+              `${makePayload("IMG_NOTE", 1200)}\nAttachment: local://image-2a1f83eb9b44c622.webp\n`,
+          },
+        },
+        async (session) => {
+          mockServer.enqueue(
+            {
+              toolCalls: [{ name: "read", arguments: { path: "img-note.txt" } }],
+              usage: { promptTokens: 2000, cachedTokens: 0, outputTokens: 20 },
+            },
+            {
+              text: "Read img-note.txt.",
+              usage: { promptTokens: 3500, cachedTokens: 2000, outputTokens: 20 },
+            }
+          );
+          await session.prompt("Inspect img-note.txt");
+
+          mockServer.enqueue({
+            text: "Buffer reply.",
+            usage: { promptTokens: 3600, cachedTokens: 3500, outputTokens: 20 },
+          });
+          await session.prompt("Buffer turn");
+
+          const reqBefore = mockServer.requests.at(-1)!;
+          const rImg = extractRefFromWireMessage(reqBefore, "IMG_NOTE_START");
+          const rImgNum = Number.parseInt(rImg.slice(1), 10);
+          const rStart = `m${String(rImgNum - 1).padStart(4, "0")}`;
+          const rEnd = `m${String(rImgNum + 1).padStart(4, "0")}`;
+
+          // Turn 3: 1) failed compress (hits protected m0001), 2) retry succeeds via F7 single-line format,
+          // 3) spin attempt in same turn gets F1 Part 3 non-fatal stop notice, 4) final assistant reply.
+          mockServer.enqueue(
+            {
+              toolCalls: [
+                {
+                  id: "tc_f1_err",
+                  name: "compress",
+                  arguments: { content: "m0001..m0004 [bad] Summary attempting to fold pinned m0001 which must fail cleanly." },
+                },
+              ],
+              usage: { promptTokens: 3700, cachedTokens: 3600, outputTokens: 40 },
+            },
+            {
+              toolCalls: [
+                {
+                  id: "tc_f1_ok",
+                  name: "compress",
+                  arguments: {
+                    content: `[${rStart}]..[${rEnd}] [Image note audit] TASK AS OF THIS BLOCK: Audited img-note.txt thoroughly with over fifty chars of detail.`,
+                  },
+                },
+              ],
+              usage: { promptTokens: 3800, cachedTokens: 3700, outputTokens: 40 },
+            },
+            {
+              toolCalls: [
+                {
+                  id: "tc_f1_spin",
+                  name: "compress",
+                  arguments: {
+                    content: `${rStart}..${rEnd} [Duplicate spin] Attempting duplicate rewrite of b1 in the exact same turn without decompress.`,
+                  },
+                },
+              ],
+              usage: { promptTokens: 2500, cachedTokens: 1900, outputTokens: 40 },
+            },
+            {
+              text: "Completed turn cleanly after guard.",
+              usage: { promptTokens: 2600, cachedTokens: 2400, outputTokens: 20 },
+            }
+          );
+          const turnRes = await session.prompt("Fold img-note.txt now");
+
+          const trErr = turnRes.toolResults.find((t) => t.toolCallId === "tc_f1_err");
+          const trOk = turnRes.toolResults.find((t) => t.toolCallId === "tc_f1_ok");
+          const trSpin = turnRes.toolResults.find((t) => t.toolCallId === "tc_f1_spin");
+          expect(trErr?.isError).toBe(true);
+          expect(trOk?.isError).toBe(false);
+          expect(trOk?.text).toContain("Do NOT call compress again");
+          expect(trSpin?.isError).toBe(false);
+          expect(trSpin?.text).toBe(
+            "[Already folded in b1 in this turn — do NOT call compress again; proceed directly with the user's task.]"
+          );
+
+          // On the request immediately after tc_f1_ok succeeded (request index -2),
+          // tc_f1_err was IMMEDIATELY co-elided while tc_f1_ok was retained for 1 turn!
+          const reqAfterOk = mockServer.requests[mockServer.requests.length - 2]!;
+          const rawAfterOk = JSON.stringify(reqAfterOk.body.messages);
+          expect(rawAfterOk).not.toContain("tc_f1_err");
+          expect(rawAfterOk).toContain("tc_f1_ok");
+          // F8: local:// image ref automatically baked into b1!
+          const b1AfterOk = findFoldBlockInRequest(reqAfterOk, "b1");
+          expect(b1AfterOk?.text).toContain("local://image-2a1f83eb9b44c622.webp");
+
+          // Next human turn: tc_f1_ok is now cleanly elided too!
+          mockServer.enqueue({
+            text: "Next turn clean.",
+            usage: { promptTokens: 2700, cachedTokens: 2500, outputTokens: 20 },
+          });
+          await session.prompt("Verify post-settle elision");
+          const rawSettled = JSON.stringify(mockServer.requests.at(-1)!.body.messages);
+          expect(rawSettled).not.toContain("tc_f1_err");
+          expect(rawSettled).not.toContain("tc_f1_ok");
+        }
+      );
+
+      // Part B: F3 inline toolResult nudge on openai-completions (zero extra role:"user") + F9 /molt status Nudge Gate
+      await withSession(
+        {
+          model: "mock-openai/mock-gpt-vision",
+          enableRpcUi: true,
+          moltEnvConfig: {
+            contextWindowOverride: 20_000,
+            nudgeGrowthTokens: 2000,
+            growthFloorTokens: 800,
+            minPressureBenefitTokens: 2000,
+            maxContextLimitPct: 0.85,
+            requireUsageSampleForPressure: false,
+            preserveRecentMessages: 1,
+            preserveRecentTokens: 5,
+            maxBreakevenTurnsNormal: 20.0,
+            maxBreakevenTurnsPressure: 25.0,
+          },
+          workFiles: {
+            "f1.txt": makePayload("INLINE_F1", 3500),
+            "f2.txt": makePayload("INLINE_F2", 3500),
+            "f3.txt": "small f3\n",
+          },
+        },
+        async (session) => {
+          mockServer.enqueue(
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f1.txt" } }],
+              usage: { promptTokens: 5000, cachedTokens: 0, outputTokens: 20 },
+            },
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f2.txt" } }],
+              usage: { promptTokens: 17_600, cachedTokens: 5000, outputTokens: 20 },
+            },
+            {
+              // Model skips inline nudge and reads f3.txt
+              toolCalls: [{ name: "read", arguments: { path: "f3.txt" } }],
+              usage: { promptTokens: 18_000, cachedTokens: 17_000, outputTokens: 20 },
+            },
+            {
+              text: "Finished reading all 3 files.",
+              usage: { promptTokens: 18_200, cachedTokens: 17_600, outputTokens: 20 },
+            }
+          );
+          await session.prompt("Read f1.txt, f2.txt, and f3.txt");
+
+          // Request #2 (pressure mid-tool-loop on openai-completions) MUST inline <molt-nudge> inside trailing role:"tool"
+          // WITHOUT adding any extra role:"user" message!
+          const nudgeReq = mockServer.requests.find((r) => findNudgeInRequest(r) !== null)!;
+          expect(nudgeReq).toBeDefined();
+          const wireMsgs = inspectWireMessages(nudgeReq);
+          const lastWire = wireMsgs[wireMsgs.length - 1]!;
+          expect(lastWire.role).toBe("tool");
+          expect(lastWire.text).toContain("<molt-nudge>");
+          expect(lastWire.text).toContain("SILENTLY");
+          // Only 1 user message in the entire request (the original prompt)!
+          expect(wireMsgs.filter((m) => m.role === "user").length).toBe(1);
+
+          // Following turn cleanly strips inline <molt-nudge> from the tool message!
+          const afterNudgeReq = mockServer.requests[nudgeReq.seq]!;
+          expect(findNudgeInRequest(afterNudgeReq)).toBeNull();
+          const prevToolCount = wireMsgs.length;
+          // Prefix before the nudged tool message is 100% byte-identical!
+          assertPrefixByteIdentical(nudgeReq, afterNudgeReq, prevToolCount - 1, {
+            label: "T17 F3 inline-nudge prefix-before-tool",
+          });
+
+          // F9: /molt status emits Nudge Gate via single-channel molt-notice (no duplicate notify!)
+          const statusRes = await session.runSlashCommand("/molt status");
+          const statusText = extractSlashText(statusRes);
+          expect(statusText).toContain("Nudge Gate:");
+          expect(statusText).toContain("r_gate=");
+          expect(statusRes.customMessages.some((m) => m.customType === "molt-notice")).toBe(true);
+          expect(
+            statusRes.notifications.filter((n) => n.message.includes("Nudge Gate:")).length
+          ).toBe(0);
+        }
+      );
+    },
+    60_000
   );
 });

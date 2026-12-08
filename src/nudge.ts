@@ -1,7 +1,14 @@
-import { formatOccurredRange, formatTokens } from "./tokens.ts";
+import { cloneWithoutSymbols } from "./state.ts";
+import {
+  estimateMessageTokens,
+  estimateTextTokens,
+  formatOccurredRange,
+  formatTokens,
+} from "./tokens.ts";
 import type {
   AgentMessage,
   CandidateRange,
+  ContentBlock,
   DistillationCandidate,
   MoltConfig,
   NudgeDecision,
@@ -109,7 +116,7 @@ export function renderNudgeText(
 
   lines.push("");
   lines.push(
-    'If folding, call compress standalone using line-form sections ("mXXXX..mYYYY [topic]", "bN..bM [topic]", or "bN [topic]" followed by summary text). If no range is settled, skip compress and continue normally.'
+    'If folding, call compress standalone using line-form sections ("mXXXX..mYYYY [topic]", "bN..bM [topic]", or "bN [topic]" followed by summary text). If you skip or defer compression, continue the user\'s task SILENTLY — never mention <molt-nudge>, compression decisions, or internal mXXXX refs in your user-facing reply.'
   );
   lines.push("</molt-nudge>");
 
@@ -132,5 +139,66 @@ export function buildTransientNudgeMessage(
     synthetic: true,
     timestamp: nowMs,
     content: [{ type: "text", text: renderNudgeText(decision, config) }],
+  };
+}
+
+/**
+ * F3 Part 2: Inject a transient `<molt-nudge>` into `messages`.
+ * - For `openai-completions` when the last non-excluded outbound message is a `toolResult`
+ *   (mid-tool-loop): do NOT append a new `role: "user"` message (which causes DeepSeek's server-side
+ *   Jinja template to strip preceding `assistant.reasoning_content` and wipe out the current turn's
+ *   KV cache!). Instead, replace that trailing `toolResult` with a symbol-stripped shallow clone
+ *   (`perCallContext = true`, never mutating the original object or `.jsonl`) with
+ *   `{ type: "text", text: "\n\n" + nudgeText }` appended to its cloned `content` array.
+ * - For `anthropic-messages`, `openai-responses`, or non-`toolResult` tails: append a standalone
+ *   transient `role: "user"` message so Anthropic places its `cache_control` breakpoint on `N-2`.
+ */
+export function injectTransientNudge(params: {
+  messages: AgentMessage[];
+  decision: NudgeDecision;
+  config: MoltConfig;
+  api?: string;
+  nowMs?: number;
+}): { inlined: boolean; transientNudgeTokens: number } {
+  const { messages, decision, config, api, nowMs = Date.now() } = params;
+
+  if (api === "openai-completions") {
+    let lastIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]!.excludeFromContext !== true) {
+        lastIdx = i;
+        break;
+      }
+    }
+    if (lastIdx >= 0 && messages[lastIdx]!.role === "toolResult") {
+      const orig = messages[lastIdx]!;
+      const nudgeText = renderNudgeText(decision, config);
+      const suffixText = `\n\n${nudgeText}`;
+      const cloned = cloneWithoutSymbols(orig);
+      let nextContent: ContentBlock[];
+      if (Array.isArray(orig.content)) {
+        nextContent = [...orig.content, { type: "text", text: suffixText }];
+      } else if (typeof orig.content === "string") {
+        nextContent = [
+          { type: "text", text: orig.content },
+          { type: "text", text: suffixText },
+        ];
+      } else {
+        nextContent = [{ type: "text", text: nudgeText }];
+      }
+      cloned.content = nextContent;
+      messages[lastIdx] = cloned;
+      return {
+        inlined: true,
+        transientNudgeTokens: estimateTextTokens(suffixText),
+      };
+    }
+  }
+
+  const nudgeMsg = buildTransientNudgeMessage(decision, config, nowMs);
+  messages.push(nudgeMsg);
+  return {
+    inlined: false,
+    transientNudgeTokens: estimateMessageTokens(nudgeMsg),
   };
 }

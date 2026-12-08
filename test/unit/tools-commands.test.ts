@@ -202,6 +202,15 @@ describe("tools and /molt commands", () => {
     expect(state1.blocks.get("b1")!.mediaRefs).toContain("https://docs.example.com/a");
     expect(state1.blocks.get("b1")!.summary).toContain("MEDIA REFS:");
 
+    // Advance to a new human user turn before cross-turn mixed batch rewrite of b1
+    rt.entries.push(
+      mkMsg("u_turn2", rt.entries[rt.entries.length - 1]!.id, {
+        role: "user",
+        content: "Next turn: refine b1 and fold module B.",
+        timestamp: 1008,
+      })
+    );
+
     // 3. Mixed atomic batch: rewrite b1 + fold m0004..m0005 -> SINGLE custom("molt") entry!
     const entriesBefore = rt.entries.length;
     const resMixed = await compressTool.execute(
@@ -229,6 +238,15 @@ describe("tools and /molt commands", () => {
     expect(moltData.blocks[0]!.blockId).toBe("b2");
     expect(moltData.rewrites?.length).toBe(1);
     expect(moltData.rewrites![0]!.blockId).toBe("b1");
+
+    // Advance to a new human user turn before cross-turn exact m0004..m0005 auto-rewrite of b2
+    rt.entries.push(
+      mkMsg("u_turn3", rt.entries[rt.entries.length - 1]!.id, {
+        role: "user",
+        content: "Next turn: update module B summary with extra context.",
+        timestamp: 1009,
+      })
+    );
 
     // 4. Exact m0004..m0005 auto-converts to rewrite of b2!
     const resAutoRw = await compressTool.execute(
@@ -451,13 +469,21 @@ describe("tools and /molt commands", () => {
     await moltCmd.handler("undo b1", rt.ctx);
     expect(rt.entries.length).toBe(lenBefore);
 
-    // /molt toggle disables and re-enables
+    // /molt toggle disables and re-enables; single-channel output via sendMessage("molt-notice") without duplicate notify
+    const notifCountBeforeCmds = rt.notifications.length;
     await moltCmd.handler("toggle", rt.ctx);
     expect(rt.entries.length).toBe(lenBefore + 1);
     await moltCmd.handler("cache full", rt.ctx);
     expect(
-      rt.notifications.some((n) => n.msg.includes("=== GRAND LEDGER ==="))
+      rt.sentMessages.some(
+        (m) =>
+          m.customType === "molt-notice" &&
+          typeof m.content === "string" &&
+          m.content.includes("=== GRAND LEDGER ===")
+      )
     ).toBe(true);
+    // No duplicate ctx.ui.notify emitted when pi.sendMessage succeeded!
+    expect(rt.notifications.length).toBe(notifCountBeforeCmds);
     // All command outputs sent via sendMessage have excludeFromContext: true
     expect(rt.sentMessages.every((m) => m.excludeFromContext === true)).toBe(true);
   });

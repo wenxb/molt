@@ -1,3 +1,4 @@
+import { isHumanUserMessage } from "./branch-align.ts";
 import { computeEffectiveThresholds } from "./config.ts";
 import {
   buildBlockSpanMap,
@@ -6,6 +7,7 @@ import {
   computeT1CandidateRanges,
   createCircuitBreaker,
   getElidedCarrierNodeIndices,
+  getPureCompressCallId,
   isCircuitBreakerBlockingNudge,
   isRangeBlockedByFailureGuard,
   recordCompressFailure,
@@ -74,6 +76,73 @@ export function extractPricingMultipliers(model?: ModelInfo): PricingMultipliers
       : 4.0;
 
   return { r, w, q, hasExplicitCost: hasInput };
+}
+
+export const MID_TOOL_LOOP_NORMAL_MIN_ROUNDS = 6;
+
+/**
+ * F2: Apply `config.breakevenFloorR` (default 0.08) to online Nudge admission gating so
+ * ultra-cheap cacheRead pricing (e.g. DeepSeek r=0.02, w/r=50) does not deadlock normal T1
+ * and standalone T2/T3 folds. CacheLedger post-hoc billing still uses raw `pricing.r`.
+ */
+export function toGatePricing(
+  pricing: PricingMultipliers,
+  config: MoltConfig
+): PricingMultipliers {
+  const rGate = Math.min(1.0, Math.max(pricing.r, config.breakevenFloorR));
+  return {
+    ...pricing,
+    r: rGate,
+    w: Math.max(pricing.w, rGate),
+  };
+}
+
+/**
+ * F3 Part 1: Count non-compress tool-call assistant rounds since the last human `user` message
+ * when the current outbound view ends on a `toolResult` (mid-tool-loop).
+ */
+export function countToolRoundsSinceLastHumanUser(
+  messages: readonly AgentMessage[]
+): { endsWithToolResult: boolean; toolRounds: number } {
+  let lastNonExcludedIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.excludeFromContext !== true) {
+      lastNonExcludedIdx = i;
+      break;
+    }
+  }
+  if (
+    lastNonExcludedIdx < 0 ||
+    messages[lastNonExcludedIdx]!.role !== "toolResult"
+  ) {
+    return { endsWithToolResult: false, toolRounds: 0 };
+  }
+
+  let lastHumanIdx = -1;
+  for (let i = lastNonExcludedIdx - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.excludeFromContext === true) continue;
+    if (isHumanUserMessage(m)) {
+      lastHumanIdx = i;
+      break;
+    }
+  }
+
+  let toolRounds = 0;
+  for (let i = lastHumanIdx + 1; i <= lastNonExcludedIdx; i++) {
+    const m = messages[i]!;
+    if (m.excludeFromContext === true) continue;
+    if (m.role === "assistant" && Array.isArray(m.content)) {
+      const hasToolCall = m.content.some(
+        (b) => b && typeof b === "object" && b.type === "toolCall"
+      );
+      if (hasToolCall && getPureCompressCallId(m) === null) {
+        toolRounds += 1;
+      }
+    }
+  }
+
+  return { endsWithToolResult: true, toolRounds };
 }
 
 /**
@@ -364,6 +433,11 @@ export class EconomicsEngine {
   public lastTransientNudgeTokens = 0;
 
   public awaitingPostFoldUsage = false;
+  public postFoldReanchorState: {
+    modelKey: string;
+    stableRenderedEstimate: number;
+    maxPossibleStablePrompt: number;
+  } | null = null;
   public lastNudgeRefTokens = 0;
   public pendingFoldedTiers = new Set<BlockTier>();
 
@@ -398,6 +472,7 @@ export class EconomicsEngine {
     this.lastSentSnapshot = null;
     this.lastTransientNudgeTokens = 0;
     this.awaitingPostFoldUsage = false;
+    this.postFoldReanchorState = null;
     this.lastNudgeRefTokens = 0;
     this.pendingFoldedTiers.clear();
     this.lastShownByTier = { 1: -Infinity, 2: -Infinity, 3: -Infinity };
@@ -424,6 +499,7 @@ export class EconomicsEngine {
   public onManualBlockMutation(): void {
     this.billingBaseline = null;
     this.awaitingPostFoldUsage = false;
+    this.postFoldReanchorState = null;
     this.estimateHoldRounds = 0;
     this.pendingFoldedTiers.clear();
     this.lastShownByTier = { 1: -Infinity, 2: -Infinity, 3: -Infinity };
@@ -438,6 +514,7 @@ export class EconomicsEngine {
    */
   public estimatePromptWatermark(params: {
     renderedMessages: readonly AgentMessage[];
+    retainedCarrierTokens?: number;
     unfoldedPrunedIds: ReadonlySet<string>;
     branchState: ReplayedBranchState;
     modelKey: string;
@@ -447,8 +524,20 @@ export class EconomicsEngine {
     overhead: number;
     tokenCountSource: "usage" | "estimate";
   } {
-    const { renderedMessages, unfoldedPrunedIds, branchState, modelKey } = params;
-    const renderedEstimate = estimateMessagesTokens(renderedMessages);
+    const {
+      renderedMessages,
+      retainedCarrierTokens = 0,
+      unfoldedPrunedIds,
+      branchState,
+      modelKey,
+    } = params;
+    // Exclude active-tail retained compress carrier so renderedEstimate aligns dimensionally
+    // with `billingBaseline.renderedEstimate` (stableRenderedEstimate) and avoids double-counting.
+    const renderedEstimate = Math.max(
+      0,
+      estimateMessagesTokens(renderedMessages) -
+        Math.max(0, retainedCarrierTokens)
+    );
 
     const baseline = this.billingBaseline;
     if (!baseline || baseline.modelKey !== modelKey) {
@@ -475,13 +564,13 @@ export class EconomicsEngine {
     }
 
     // Same activeBlocksSig: start from real billed watermark + positive rendered delta
-    const prevNudgeDeduction = baseline.hadTransientNudge
-      ? baseline.transientNudgeTokens
-      : 0;
+    const prevTransientDeduction =
+      (baseline.hadTransientNudge ? baseline.transientNudgeTokens : 0) +
+      (baseline.retainedCarrierTokens ?? 0);
     const deltaRendered = Math.max(0, renderedEstimate - baseline.renderedEstimate);
     let baselineAdjusted = Math.max(
       0,
-      baseline.promptTokens - prevNudgeDeduction + deltaRendered
+      baseline.promptTokens - prevTransientDeduction + deltaRendered
     );
 
     // V2-H3: check if omp supersedeReads/dropUseless newly pruned any unfolded entryId
@@ -520,6 +609,7 @@ export class EconomicsEngine {
       );
       this.absorbCount += 1;
       this.abortReanchor = null;
+      this.postFoldReanchorState = null;
       this.lastShownByTier = { 1: -Infinity, 2: -Infinity, 3: -Infinity };
       this.lastShownTurnByTier = { 1: -1, 2: -1, 3: -1 };
       this.lastPressureNudgeTokens = -Infinity;
@@ -533,40 +623,48 @@ export class EconomicsEngine {
   public evaluateNudge(params: {
     alignment: AlignmentResult;
     renderedMessages: readonly AgentMessage[];
+    retainedCarrierTokens?: number;
     unfoldedPrunedIds: ReadonlySet<string>;
     branchState: ReplayedBranchState;
     config: MoltConfig;
     model?: ModelInfo;
     modelKey: string;
     nowMs?: number;
+    dryRun?: boolean;
   }): NudgeDecision {
     const {
       alignment,
       renderedMessages,
+      retainedCarrierTokens = 0,
       unfoldedPrunedIds,
       branchState,
       config,
       model,
       modelKey,
       nowMs = Date.now(),
+      dryRun = false,
     } = params;
 
     const thresholds = computeEffectiveThresholds(config, model?.contextWindow);
-    const pricing = extractPricingMultipliers(model);
+    const rawPricing = extractPricingMultipliers(model);
+    const gatePricing = toGatePricing(rawPricing, config);
     const {
       effectivePromptTokens,
       overhead,
       tokenCountSource,
     } = this.estimatePromptWatermark({
       renderedMessages,
+      retainedCarrierTokens,
       unfoldedPrunedIds,
       branchState,
       modelKey,
     });
 
-    // Settle any pending abort reanchor before evaluating growth
-    this.settleAbortReanchorIfNeeded(effectivePromptTokens);
-    this.lastKnownPromptTokens = effectivePromptTokens;
+    // Settle any pending abort reanchor before evaluating growth (skip mutation in dryRun)
+    if (!dryRun) {
+      this.settleAbortReanchorIfNeeded(effectivePromptTokens);
+      this.lastKnownPromptTokens = effectivePromptTokens;
+    }
 
     const usagePct = effectivePromptTokens / thresholds.contextWindow;
     const payableAbortDebt = this.absorbCount >= 2 ? this.absorbedDebt : 0;
@@ -612,11 +710,16 @@ export class EconomicsEngine {
       usagePct >= config.escalationBandStartPct &&
       usagePct < config.maxContextLimitPct;
 
-    const cbStatus = isCircuitBreakerBlockingNudge(
-      this.circuitBreaker,
-      isEmergency,
-      nowMs
-    );
+    const cbStatus = dryRun
+      ? isCircuitBreakerBlockingNudge(
+          {
+            ...this.circuitBreaker,
+            rangeFailCounts: new Map(this.circuitBreaker.rangeFailCounts),
+          },
+          isEmergency,
+          nowMs
+        )
+      : isCircuitBreakerBlockingNudge(this.circuitBreaker, isEmergency, nowMs);
     if (cbStatus.blocked) {
       return makeNoNudge("circuit_breaker_tripped");
     }
@@ -652,7 +755,7 @@ export class EconomicsEngine {
         sourceTokensS: t1TotalTokens,
         tailTokensT,
         summaryTokensSigma: sigma,
-        pricing,
+        pricing: gatePricing,
       });
     }
 
@@ -674,7 +777,7 @@ export class EconomicsEngine {
         activeNodes: alignment.activeNodes,
         branchState,
         config,
-        pricing,
+        pricing: gatePricing,
         overheadTokens: overhead,
         requireOld: true,
         relaxedTrigger: false,
@@ -686,7 +789,7 @@ export class EconomicsEngine {
         activeNodes: alignment.activeNodes,
         branchState,
         config,
-        pricing,
+        pricing: gatePricing,
         overheadTokens: overhead,
         requireOld: true,
         relaxedTrigger: false,
@@ -698,7 +801,7 @@ export class EconomicsEngine {
         activeNodes: alignment.activeNodes,
         branchState,
         config,
-        pricing,
+        pricing: gatePricing,
         overheadTokens: overhead,
         requireOld: false,
         relaxedTrigger: true,
@@ -710,7 +813,7 @@ export class EconomicsEngine {
         activeNodes: alignment.activeNodes,
         branchState,
         config,
-        pricing,
+        pricing: gatePricing,
         overheadTokens: overhead,
         requireOld: false,
         relaxedTrigger: true,
@@ -777,7 +880,7 @@ export class EconomicsEngine {
         tokenCountSource === "estimate" &&
         this.estimateHoldRounds < config.maxEstimateHoldRounds
       ) {
-        this.estimateHoldRounds += 1;
+        if (!dryRun) this.estimateHoldRounds += 1;
         return makeNoNudge(
           "estimate_hold_for_emergency",
           t1Candidates,
@@ -843,7 +946,7 @@ export class EconomicsEngine {
         tokenCountSource === "estimate" &&
         this.estimateHoldRounds < config.maxEstimateHoldRounds
       ) {
-        this.estimateHoldRounds += 1;
+        if (!dryRun) this.estimateHoldRounds += 1;
         return makeNoNudge(
           "estimate_hold_for_pressure",
           t1Candidates,
@@ -903,12 +1006,28 @@ export class EconomicsEngine {
       );
     }
 
+    // F3 Part 1: In normal zone (not escalation/pressure/emergency), defer mid-tool-loop nudges
+    // until either the human turn boundary or >= 6 consecutive tool rounds in a single prompt.
+    const toolLoopInfo = countToolRoundsSinceLastHumanUser(renderedMessages);
+    const deferNormalMidToolLoop =
+      !isEscalation &&
+      toolLoopInfo.endsWithToolResult &&
+      toolLoopInfo.toolRounds < MID_TOOL_LOOP_NORMAL_MIN_ROUNDS;
+
     // ------------------------------------------------------------------------
     // Priority 3: t1HarvestStall automatic upgrade to T3 / T2 (V2-C1, V2-H4)
     // ------------------------------------------------------------------------
     if (this.t1HarvestStall) {
       const stallT3 = strictT3.length > 0 ? strictT3 : fallbackT3;
       if (stallT3.length > 0 && escalationTierCooldownOk(3)) {
+        if (deferNormalMidToolLoop) {
+          return makeNoNudge(
+            "mid_tool_loop_deferred",
+            t1Candidates,
+            t1TotalTokens,
+            t1Breakeven
+          );
+        }
         return buildDecision({
           mode: "stall",
           primaryTier: 3,
@@ -918,6 +1037,14 @@ export class EconomicsEngine {
       }
       const stallT2 = strictT2.length > 0 ? strictT2 : fallbackT2;
       if (stallT2.length > 0 && escalationTierCooldownOk(2)) {
+        if (deferNormalMidToolLoop) {
+          return makeNoNudge(
+            "mid_tool_loop_deferred",
+            t1Candidates,
+            t1TotalTokens,
+            t1Breakeven
+          );
+        }
         return buildDecision({
           mode: "stall",
           primaryTier: 2,
@@ -943,6 +1070,14 @@ export class EconomicsEngine {
       t1Breakeven <= config.maxBreakevenTurnsNormal &&
       normalTierCooldownOk(1)
     ) {
+      if (deferNormalMidToolLoop) {
+        return makeNoNudge(
+          "mid_tool_loop_deferred",
+          t1Candidates,
+          t1TotalTokens,
+          t1Breakeven
+        );
+      }
       return buildDecision({
         mode: "normal",
         primaryTier: 1,
@@ -962,6 +1097,14 @@ export class EconomicsEngine {
 
       const eligibleT3 = strictT3.filter(highTierAcceptable);
       if (eligibleT3.length > 0 && normalTierCooldownOk(3)) {
+        if (deferNormalMidToolLoop) {
+          return makeNoNudge(
+            "mid_tool_loop_deferred",
+            t1Candidates,
+            t1TotalTokens,
+            t1Breakeven
+          );
+        }
         return buildDecision({
           mode: "normal",
           primaryTier: 3,
@@ -971,6 +1114,14 @@ export class EconomicsEngine {
       }
       const eligibleT2 = strictT2.filter(highTierAcceptable);
       if (eligibleT2.length > 0 && normalTierCooldownOk(2)) {
+        if (deferNormalMidToolLoop) {
+          return makeNoNudge(
+            "mid_tool_loop_deferred",
+            t1Candidates,
+            t1TotalTokens,
+            t1Breakeven
+          );
+        }
         return buildDecision({
           mode: "normal",
           primaryTier: 2,
@@ -1120,6 +1271,7 @@ export class EconomicsEngine {
   }): void {
     const { hasNewT1, hasNewHighTier, foldedTiers, t1FoldedTokens, netSavedTokens } = params;
     this.awaitingPostFoldUsage = true;
+    this.postFoldReanchorState = null;
     this.abortReanchor = null;
     this.absorbedDebt = 0;
     this.absorbCount = 0;
@@ -1230,7 +1382,11 @@ export class EconomicsEngine {
       const transientNudgeTokens = sent?.hadTransientNudge
         ? sent.transientNudgeTokens
         : 0;
-      const overhead = Math.max(0, promptTokens - renderedEst - transientNudgeTokens);
+      const retainedCarrierTokens = sent?.retainedCarrierTokens ?? 0;
+      const overhead = Math.max(
+        0,
+        promptTokens - renderedEst - transientNudgeTokens - retainedCarrierTokens
+      );
 
       this.billingBaseline = {
         promptTokens,
@@ -1239,6 +1395,7 @@ export class EconomicsEngine {
         modelKey: sent?.modelKey ?? currentModelKey,
         hadTransientNudge: sent?.hadTransientNudge ?? false,
         transientNudgeTokens,
+        retainedCarrierTokens,
         renderedEstimate: renderedEst,
         overhead,
         unfoldedPrunedIds: new Set(sent?.unfoldedPrunedIds ?? []),
@@ -1246,10 +1403,55 @@ export class EconomicsEngine {
 
       // C2-bis & V2-C2: ONLY release awaitingPostFoldUsage when the billed turn
       // actually carried the latest activeBlocksSig (post-fold / post-rewrite)!
+      const billedModelKey = sent?.modelKey ?? currentModelKey;
       if (sent !== null && sent.activeBlocksSig === currentBranchState.activeBlocksSig) {
         if (this.awaitingPostFoldUsage) {
-          this.releasePostFoldCooldown(promptTokens);
+          const maxPossibleStablePrompt = Math.max(
+            0,
+            promptTokens - transientNudgeTokens
+          );
+          this.releasePostFoldCooldown(
+            Math.max(0, maxPossibleStablePrompt - retainedCarrierTokens)
+          );
+          this.postFoldReanchorState =
+            retainedCarrierTokens > 0
+              ? {
+                  modelKey: billedModelKey,
+                  stableRenderedEstimate: renderedEst,
+                  maxPossibleStablePrompt,
+                }
+              : null;
+        } else if (this.postFoldReanchorState !== null) {
+          if (billedModelKey !== this.postFoldReanchorState.modelKey) {
+            this.postFoldReanchorState = null;
+          } else if (retainedCarrierTokens === 0) {
+            // Bidirectional post-elision watermark calibration:
+            // corrects both underestimation (ASCII/code) and overestimation (e.g. CJK 1.2 tok/char)
+            // of the elided `(A_ok, TR_ok)` carrier without swallowing genuine growth added on Turn +2.
+            // Upper-bounded by `maxPossibleStablePrompt` (Turn +1 prompt minus nudge) since realCarrier >= 0.
+            const state = this.postFoldReanchorState;
+            this.postFoldReanchorState = null;
+            const growthBetweenTurns = Math.max(
+              0,
+              renderedEst - state.stableRenderedEstimate
+            );
+            const refined = Math.min(
+              state.maxPossibleStablePrompt,
+              Math.max(0, promptTokens - transientNudgeTokens - growthBetweenTurns)
+            );
+            this.lastNudgeRefTokens = refined;
+            for (const tier of [1, 2, 3] as const) {
+              if (this.lastShownByTier[tier] > refined) {
+                this.lastShownByTier[tier] = refined;
+              }
+            }
+            if (this.lastPressureNudgeTokens > refined) {
+              this.lastPressureNudgeTokens = refined;
+            }
+          }
         }
+      } else if (!this.awaitingPostFoldUsage && this.postFoldReanchorState !== null) {
+        this.postFoldReanchorState = null;
       }
     } else if (
       sent !== null &&
@@ -1258,6 +1460,7 @@ export class EconomicsEngine {
     ) {
       // Mock / provider without usage reporting: still release cooldown once post-fold turn completes
       this.releasePostFoldCooldown(sent.renderedEstimate);
+      this.postFoldReanchorState = null;
     }
   }
 

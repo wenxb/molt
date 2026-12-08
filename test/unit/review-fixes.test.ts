@@ -433,6 +433,15 @@ describe("final-reviewer regression suite (items #1-#8)", () => {
     const f1Data = rt.entries[rt.entries.length - 1]!.data as Extract<MoltEntryData, { op: "fold" }>;
     f1Data.blocks[0]!.tier = 2;
 
+    // Advance to a new human user turn so legitimate cross-turn partial cut converts to REWRITE
+    rt.entries.push(
+      mkMsg("e6_next", rt.entries[rt.entries.length - 1]!.id, {
+        role: "user",
+        content: "Next turn: update b1 summary with extra detail.",
+        timestamp: 1005,
+      })
+    );
+
     // 4a. Partial cut m0002..m0002 expands to exact b1 (m0002..m0003) -> auto-converts to REWRITE keeping Tier 2!
     const partialRes = await compress.execute(
       "c2",

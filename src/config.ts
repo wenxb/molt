@@ -28,6 +28,7 @@ export const DEFAULT_CONFIG: MoltConfig = {
   maxBreakevenTurnsNormal: 8.0,
   maxBreakevenTurnsPressure: 16.0,
   maxBreakevenTurnsHighTier: 25.0,
+  breakevenFloorR: 0.08,
   preserveRecentMessages: 4,
   preserveRecentTokens: 12_000,
   preserveRecentTokensPct: 0.15,
@@ -172,6 +173,9 @@ function pickPartial(obj: unknown): MoltPartialConfig {
   }
   if (typeof obj.maxBreakevenTurnsHighTier === "number") {
     out.maxBreakevenTurnsHighTier = obj.maxBreakevenTurnsHighTier;
+  }
+  if (typeof obj.breakevenFloorR === "number") {
+    out.breakevenFloorR = obj.breakevenFloorR;
   }
   if (typeof obj.preserveRecentMessages === "number") {
     out.preserveRecentMessages = obj.preserveRecentMessages;
@@ -448,6 +452,12 @@ export function mergeConfigForModel(
       DEFAULT_CONFIG.maxBreakevenTurnsHighTier,
       0.5,
       1000
+    ),
+    breakevenFloorR: clampNumber(
+      combined.breakevenFloorR,
+      DEFAULT_CONFIG.breakevenFloorR,
+      0.01,
+      1.0
     ),
     preserveRecentMessages: Math.round(
       clampNumber(

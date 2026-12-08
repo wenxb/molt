@@ -69,20 +69,23 @@ function emitCommandOutput(
   text: string,
   level: "info" | "warning" | "error" = "info"
 ): void {
+  if (typeof pi.sendMessage === "function") {
+    try {
+      pi.sendMessage({
+        customType: "molt-notice",
+        content: text,
+        display: true,
+        excludeFromContext: true,
+      });
+      return;
+    } catch {
+      // fall back to ctx.ui.notify if sendMessage throws
+    }
+  }
   try {
     ctx.ui?.notify?.(text, level);
   } catch {
     // ignore in headless mode
-  }
-  try {
-    pi.sendMessage?.({
-      customType: "molt-command-output",
-      content: text,
-      display: true,
-      excludeFromContext: true,
-    });
-  } catch {
-    // ignore if runtime sendMessage is unavailable
   }
 }
 
@@ -122,6 +125,7 @@ export function registerMoltCommand(deps: CommandDeps): void {
           config,
           economics,
           scope: "all",
+          includeNudgeGate: true,
         });
         emitCommandOutput(pi, ctx, report, "info");
         return;

@@ -1,3 +1,4 @@
+import { isHumanUserMessage, parseRefNumber } from "./branch-align.ts";
 import { mergeMediaRefs } from "./media.ts";
 import {
   buildContentBreakdown,
@@ -33,15 +34,25 @@ export function formatBlockId(num: number): string {
 }
 
 /**
- * Strict whitelist check (M2): returns the compress toolCallId iff `msg` is an `assistant`
- * containing EXACTLY ONE `toolCall` whose id is in `consumedCompressCallIds` (name === "compress"),
- * and ALL other blocks are exclusively `thinking`, `redactedThinking`/`redacted_thinking`,
- * or whitespace-only `text`.
+ * Shallow-clone an AgentMessage copying ONLY own enumerable string keys,
+ * actively stripping Symbol keys (including omp's hidden `ZYt` contextHistoryIndex)
+ * so the returned message receives `perCallContext = true` without mutating the source object.
  */
-export function getPureCompressCarrierCallId(
-  msg: AgentMessage,
-  consumedCompressCallIds: ReadonlySet<string>
-): string | null {
+export function cloneWithoutSymbols<T extends AgentMessage>(msg: T): T {
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(msg)) {
+    copy[key] = (msg as Record<string, unknown>)[key];
+  }
+  return copy as T;
+}
+
+/**
+ * Strict whitelist check for a standalone `compress` tool call carrier (regardless of success/failure):
+ * returns the compress toolCallId iff `msg` is an `assistant` containing EXACTLY ONE `toolCall`
+ * with `name === "compress"`, and ALL other blocks are exclusively `thinking`,
+ * `redactedThinking`/`redacted_thinking`, or whitespace-only `text`.
+ */
+export function getPureCompressCallId(msg: AgentMessage): string | null {
   if (msg.role !== "assistant" || !Array.isArray(msg.content)) return null;
   let matchedCallId: string | null = null;
 
@@ -53,7 +64,7 @@ export function getPureCompressCarrierCallId(
       if (
         tc.name !== "compress" ||
         typeof tc.id !== "string" ||
-        !consumedCompressCallIds.has(tc.id)
+        tc.id.length === 0
       ) {
         return null;
       }
@@ -76,6 +87,44 @@ export function getPureCompressCarrierCallId(
   }
 
   return matchedCallId;
+}
+
+/**
+ * Strict whitelist check (M2): returns the compress toolCallId iff `msg` is a pure standalone
+ * `compress` carrier whose id is in `consumedCompressCallIds`.
+ */
+export function getPureCompressCarrierCallId(
+  msg: AgentMessage,
+  consumedCompressCallIds: ReadonlySet<string>
+): string | null {
+  const callId = getPureCompressCallId(msg);
+  if (!callId || !consumedCompressCallIds.has(callId)) return null;
+  return callId;
+}
+
+/**
+ * Returns the first consumed `compress` toolCallId on an `assistant` message
+ * (even if the assistant wasn't pure — used to anchor co-elision of preceding failed retries).
+ */
+export function getConsumedCompressCallId(
+  msg: AgentMessage,
+  consumedCompressCallIds: ReadonlySet<string>
+): string | null {
+  if (msg.role !== "assistant" || !Array.isArray(msg.content)) return null;
+  for (const block of msg.content) {
+    if (!block || typeof block !== "object" || block.type !== "toolCall") {
+      continue;
+    }
+    const tc = block as ToolCallContentBlock;
+    if (
+      tc.name === "compress" &&
+      typeof tc.id === "string" &&
+      consumedCompressCallIds.has(tc.id)
+    ) {
+      return tc.id;
+    }
+  }
+  return null;
 }
 
 function isMoltEntryData(data: unknown): data is MoltEntryData {
@@ -415,18 +464,221 @@ export function getElidedCarrierNodeIndices(
 ): Set<number> {
   const elided = new Set<number>();
   for (let i = 0; i < activeNodes.length; i++) {
-    const callId = getPureCompressCarrierCallId(
-      activeNodes[i]!.message,
-      consumedCompressCallIds
-    );
-    if (!callId) continue;
-    const resIdx = resultByCallId.get(callId);
-    if (resIdx !== undefined && activeNodes[resIdx]?.message.isError !== true) {
+    const msg = activeNodes[i]!.message;
+    const consumedId = getConsumedCompressCallId(msg, consumedCompressCallIds);
+    if (!consumedId) continue;
+    const resIdx = resultByCallId.get(consumedId);
+    if (resIdx === undefined || activeNodes[resIdx]?.message.isError === true) {
+      continue;
+    }
+
+    // F1: Co-elide immediately preceding failed pure compress attempts `(A_err, TR_err)`
+    // in the same retry chain (no non-compress business turn in between).
+    let k = i - 1;
+    while (k >= 0) {
+      if (elided.has(k)) {
+        k -= 1;
+        continue;
+      }
+      const trMsg = activeNodes[k]!.message;
+      if (
+        trMsg.role === "toolResult" &&
+        trMsg.isError === true &&
+        typeof trMsg.toolCallId === "string" &&
+        trMsg.toolCallId.length > 0
+      ) {
+        let aIdx = k - 1;
+        while (aIdx >= 0 && elided.has(aIdx)) {
+          aIdx -= 1;
+        }
+        if (aIdx >= 0) {
+          const errCallId = getPureCompressCallId(activeNodes[aIdx]!.message);
+          if (errCallId !== null && errCallId === trMsg.toolCallId) {
+            elided.add(aIdx);
+            elided.add(k);
+            k = aIdx - 1;
+            continue;
+          }
+        }
+      }
+      break;
+    }
+
+    const pureCallId = getPureCompressCarrierCallId(msg, consumedCompressCallIds);
+    if (pureCallId !== null) {
       elided.add(i);
       elided.add(resIdx);
     }
   }
   return elided;
+}
+
+function parseToolCallArguments(
+  rawArgs: Record<string, unknown> | string | undefined
+): Record<string, unknown> | null {
+  if (!rawArgs) return null;
+  if (typeof rawArgs === "object") return rawArgs;
+  if (typeof rawArgs === "string") {
+    try {
+      const parsed: unknown = JSON.parse(rawArgs);
+      return parsed && typeof parsed === "object"
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function collectDescendantBlockIds(
+  block: LiveFoldBlock,
+  blocksById?: ReadonlyMap<string, LiveFoldBlock>
+): Set<string> {
+  const ids = new Set<string>();
+  const stack: string[] = [...block.directBlockIds];
+  while (stack.length > 0) {
+    const cid = stack.pop()!;
+    const lower = cid.toLowerCase();
+    if (ids.has(lower)) continue;
+    ids.add(lower);
+    if (blocksById) {
+      const child = blocksById.get(cid) ?? blocksById.get(lower);
+      if (child) {
+        for (const grandChild of child.directBlockIds) {
+          stack.push(grandChild);
+        }
+      }
+    }
+  }
+  return ids;
+}
+
+function decompressTargetMatchesBlock(
+  target: string,
+  block: LiveFoldBlock,
+  blocksById?: ReadonlyMap<string, LiveFoldBlock>
+): boolean {
+  const t = target.trim().toLowerCase();
+  if (!t) return false;
+  if (t === block.blockId.toLowerCase()) return true;
+  if (collectDescendantBlockIds(block, blocksById).has(t)) return true;
+
+  const bStart = parseRefNumber(block.startRef);
+  const bEnd = parseRefNumber(block.endRef);
+  if (bStart === null || bEnd === null) return false;
+
+  const rangeMatch = /^(m\d+)\.\.(m\d+)$/i.exec(t);
+  if (rangeMatch) {
+    const rS = parseRefNumber(rangeMatch[1]!);
+    const rE = parseRefNumber(rangeMatch[2]!);
+    if (rS !== null && rE !== null) {
+      return !(rE < bStart || rS > bEnd);
+    }
+  }
+  const singleMatch = /^(m\d+)$/i.exec(t);
+  if (singleMatch) {
+    const seq = parseRefNumber(singleMatch[1]!);
+    if (seq !== null) {
+      return seq >= bStart && seq <= bEnd;
+    }
+  }
+  return false;
+}
+
+/**
+ * Find the branch index of the last human `user` message in `postResetBranch` (-1 if none).
+ */
+export function getLastHumanUserBranchIndex(
+  postResetBranch: readonly SessionEntry[]
+): number {
+  for (let i = postResetBranch.length - 1; i >= 0; i--) {
+    const e = postResetBranch[i]!;
+    if (e.type === "message" && e.message && isHumanUserMessage(e.message)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * F1 same-turn repeat-fold / repeat-rewrite guard helper:
+ * Inspect entries strictly after `lastHumanUserBranchIdx` to determine whether `block`
+ * was created or rewritten in the current human user turn without an intervening
+ * non-error `decompress` targeting `block` (or a message ref covered by `block`).
+ */
+export function getBlockCurrentTurnMutationState(
+  block: LiveFoldBlock,
+  postResetBranch: readonly SessionEntry[],
+  lastHumanUserBranchIdx: number,
+  blocksById?: ReadonlyMap<string, LiveFoldBlock>
+): { createdSinceDecompress: boolean; rewritesSinceDecompress: number } {
+  const toolResultErrorByCallId = new Map<string, boolean>();
+  for (let idx = lastHumanUserBranchIdx + 1; idx < postResetBranch.length; idx++) {
+    const e = postResetBranch[idx]!;
+    if (
+      e.type === "message" &&
+      e.message?.role === "toolResult" &&
+      typeof e.message.toolCallId === "string"
+    ) {
+      toolResultErrorByCallId.set(
+        e.message.toolCallId,
+        e.message.isError === true
+      );
+    }
+  }
+
+  let createdSinceDecompress = false;
+  let rewritesSinceDecompress = 0;
+
+  for (let idx = lastHumanUserBranchIdx + 1; idx < postResetBranch.length; idx++) {
+    const entry = postResetBranch[idx]!;
+    if (
+      entry.type === "custom" &&
+      entry.customType === MOLT_CUSTOM_TYPE &&
+      isMoltEntryData(entry.data) &&
+      entry.data.op === "fold"
+    ) {
+      if (
+        Array.isArray(entry.data.blocks) &&
+        entry.data.blocks.some((b) => b.blockId === block.blockId)
+      ) {
+        createdSinceDecompress = true;
+      }
+      if (
+        Array.isArray(entry.data.rewrites) &&
+        entry.data.rewrites.some((rw) => rw.blockId === block.blockId)
+      ) {
+        rewritesSinceDecompress += 1;
+      }
+      continue;
+    }
+
+    if (
+      entry.type === "message" &&
+      entry.message?.role === "assistant" &&
+      Array.isArray(entry.message.content)
+    ) {
+      for (const b of entry.message.content) {
+        if (!b || typeof b !== "object" || b.type !== "toolCall") continue;
+        const tc = b as ToolCallContentBlock;
+        if (tc.name !== "decompress") continue;
+        // Require a completed non-error decompress result:
+        // aborted (missing toolResult) or in-flight parallel decompress has `undefined`, never unlocks!
+        if (toolResultErrorByCallId.get(tc.id) !== false) continue;
+        const args = parseToolCallArguments(tc.arguments);
+        if (
+          typeof args?.target === "string" &&
+          decompressTargetMatchesBlock(args.target, block, blocksById)
+        ) {
+          createdSinceDecompress = false;
+          rewritesSinceDecompress = 0;
+        }
+      }
+    }
+  }
+
+  return { createdSinceDecompress, rewritesSinceDecompress };
 }
 
 /**

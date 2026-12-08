@@ -7,7 +7,7 @@ import type {
 
 export const MAX_MEDIA_REFS = 32;
 
-const URL_RE = /\b(?:https?|s3|gs|file):\/\/[^\s<>"'`)\]}]+/gi;
+const URL_RE = /\b(?:https?|s3|gs|file|local):\/\/[^\s<>"'`)\]}]+/gi;
 const FILE_ID_RE = /\b(?:file-[A-Za-z0-9_-]{8,}|file_[A-Za-z0-9_-]{8,}|files\/[A-Za-z0-9_-]{8,})\b/g;
 
 // Query parameter names indicating ephemeral/signed URLs that must not be frozen

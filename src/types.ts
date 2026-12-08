@@ -385,6 +385,7 @@ export interface MoltPartialConfig {
   maxBreakevenTurnsNormal?: number;
   maxBreakevenTurnsPressure?: number;
   maxBreakevenTurnsHighTier?: number;
+  breakevenFloorR?: number;
   preserveRecentMessages?: number;
   preserveRecentTokens?: number;
   preserveRecentTokensPct?: number;
@@ -425,6 +426,7 @@ export interface MoltConfig {
   maxBreakevenTurnsNormal: number;
   maxBreakevenTurnsPressure: number;
   maxBreakevenTurnsHighTier: number;
+  breakevenFloorR: number;
   preserveRecentMessages: number;
   preserveRecentTokens: number;
   preserveRecentTokensPct: number;
@@ -542,6 +544,7 @@ export interface BillingBaseline {
   modelKey: string;
   hadTransientNudge: boolean;
   transientNudgeTokens: number;
+  retainedCarrierTokens?: number;
   renderedEstimate: number;
   overhead: number;
   unfoldedPrunedIds: Set<string>;
@@ -645,6 +648,7 @@ export interface SentContextSnapshot {
   renderedEstimate: number;
   hadTransientNudge: boolean;
   transientNudgeTokens: number;
+  retainedCarrierTokens?: number;
   modelKey: string;
   messageFingerprints: string[];
   systemPromptHash: string;
