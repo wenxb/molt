@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { alignMessagesWithBranch } from "../../src/branch-align.ts";
 import { CacheLedger } from "../../src/cache-ledger.ts";
+import { formatStatusBarText } from "../../src/commands.ts";
 import { mergeConfigForModel } from "../../src/config.ts";
 import {
   EconomicsEngine,
@@ -565,5 +566,221 @@ describe("economics, nudge, cache-ledger", () => {
     expect(reportFull).toContain("PAID BACK");
     expect(reportFull).toContain("=== ANOMALY LINE ITEMS ===");
     expect(reportFull).toContain("=== ALL TURN LINE ITEMS ===");
+  });
+
+  test("CacheLedger active cache-health guard: detects prefix_drift (2t), cache_frozen (3t), upstream_cache_drop (3t), ignores transient nudges / host prunes / idle TTL, and auto-recovers", () => {
+    const ledger = new CacheLedger();
+    ledger.setSystemPromptHash("SYS_STATIC");
+    const model = "linuxdo/deepseek-v4.1-flash";
+
+    const fakeBranchState = {
+      enabled: true,
+      blocks: new Map(),
+      activeBlocks: [],
+      activeBlocksSig: "",
+      consumedCompressCallIds: new Set<string>(),
+      nextBlockSeq: 1,
+      totalAssistantTurns: 0,
+    };
+    const fakeCtx = {
+      sessionManager: { getBranch: () => [], getLeafId: () => null },
+      ui: {
+        theme: {
+          fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
+        },
+      },
+    } as never;
+
+    // --- Part A: Outbound prefix_drift fires after 2 consecutive mutated turns ---
+    const u1: AgentMessage = { role: "user", content: "[m0001] start", timestamp: 1000 };
+    const a1: AgentMessage = { role: "assistant", content: [{ type: "text", text: "ok" }], timestamp: 1001 };
+
+    // Turn 1: baseline
+    ledger.recordOutboundContext(
+      [u1, a1, { role: "developer", content: "[m0108] retry", timestamp: 1002 }],
+      model,
+      10_000
+    );
+    ledger.recordTurnUsage({
+      usage: { input: 200, cacheRead: 58_240, cacheWrite: 0, output: 20, totalTokens: 58_460 },
+      modelKey: model,
+      nowMs: 10_000,
+    });
+    expect(ledger.getHealthAlert()).toBeNull();
+    expect(formatStatusBarText(fakeBranchState, fakeCtx, ledger)).toBe("<muted>molt: ready</muted>");
+
+    // Turn 2: 1st interior mutation at msg#2 (developer) -> streak=1, no alert yet
+    ledger.recordOutboundContext(
+      [
+        u1,
+        a1,
+        { role: "developer", content: "[m0110] retry", timestamp: 1002 },
+        { role: "assistant", content: [{ type: "text", text: "step 2" }], timestamp: 1003 },
+      ],
+      model,
+      20_000
+    );
+    ledger.recordTurnUsage({
+      usage: { input: 1_000, cacheRead: 58_240, cacheWrite: 0, output: 20, totalTokens: 59_260 },
+      modelKey: model,
+      nowMs: 20_000,
+    });
+    expect(ledger.getHealthAlert()).toBeNull();
+
+    // Turn 3: 2nd consecutive interior mutation at msg#2 -> prefix_drift alert fires!
+    ledger.recordOutboundContext(
+      [
+        u1,
+        a1,
+        { role: "developer", content: "[m0112] retry", timestamp: 1002 },
+        { role: "assistant", content: [{ type: "text", text: "step 2" }], timestamp: 1003 },
+        { role: "assistant", content: [{ type: "text", text: "step 3" }], timestamp: 1004 },
+      ],
+      model,
+      30_000
+    );
+    ledger.recordTurnUsage({
+      usage: { input: 2_000, cacheRead: 58_240, cacheWrite: 0, output: 20, totalTokens: 60_260 },
+      modelKey: model,
+      nowMs: 30_000,
+    });
+    const driftAlert = ledger.getHealthAlert();
+    expect(driftAlert?.kind).toBe("prefix_drift");
+    expect(driftAlert?.consecutiveTurns).toBe(2);
+    expect(driftAlert?.drift?.messageIndex).toBe(2);
+    expect(driftAlert?.drift?.messageRole).toBe("developer");
+
+    const firstToast = ledger.consumePendingNotification();
+    expect(firstToast).toContain("msg #2 (developer)");
+    expect(firstToast).toContain("/molt cache");
+    // Same incident must NOT spam notification a second time
+    expect(ledger.consumePendingNotification()).toBeNull();
+
+    // Status bar turns warning color with drift badge & /molt cache includes ALERT line
+    const barDrift = formatStatusBarText(fakeBranchState, fakeCtx, ledger);
+    expect(barDrift).toContain("<warning>");
+    expect(barDrift).toContain("cache drift @msg#2");
+    expect(ledger.formatReport(false)).toContain("ALERT:");
+
+    // Turn 4: prefix stabilizes -> alert clears automatically!
+    ledger.recordOutboundContext(
+      [
+        u1,
+        a1,
+        { role: "developer", content: "[m0112] retry", timestamp: 1002 },
+        { role: "assistant", content: [{ type: "text", text: "step 2" }], timestamp: 1003 },
+        { role: "assistant", content: [{ type: "text", text: "step 3" }], timestamp: 1004 },
+        { role: "assistant", content: [{ type: "text", text: "step 4" }], timestamp: 1005 },
+      ],
+      model,
+      40_000
+    );
+    ledger.recordTurnUsage({
+      usage: { input: 500, cacheRead: 60_500, cacheWrite: 0, output: 20, totalTokens: 61_020 },
+      modelKey: model,
+      nowMs: 40_000,
+    });
+    expect(ledger.getHealthAlert()).toBeNull();
+    expect(formatStatusBarText(fakeBranchState, fakeCtx, ledger)).toBe("<muted>molt: ready</muted>");
+
+    // --- Part B: Transient <molt-nudge> removal & host prunedAt NEVER trigger false drift ---
+    const trBase: AgentMessage = {
+      role: "toolResult",
+      toolCallId: "tc1",
+      toolName: "read",
+      content: [
+        { type: "text", text: "[m0005] file body" },
+        { type: "text", text: "<molt-nudge>compress now</molt-nudge>" },
+      ],
+      timestamp: 1006,
+    };
+    const stablePrefix: AgentMessage[] = [
+      u1,
+      a1,
+      { role: "developer", content: "[m0112] retry", timestamp: 1002 },
+      { role: "assistant", content: [{ type: "text", text: "step 2" }], timestamp: 1003 },
+      { role: "assistant", content: [{ type: "text", text: "step 3" }], timestamp: 1004 },
+      { role: "assistant", content: [{ type: "text", text: "step 4" }], timestamp: 1005 },
+    ];
+    ledger.recordOutboundContext([...stablePrefix, trBase], model, 50_000, {
+      transientTailTokens: 200,
+    });
+    ledger.recordTurnUsage({
+      usage: { input: 600, cacheRead: 61_000, cacheWrite: 0, output: 20, totalTokens: 61_620 },
+      modelKey: model,
+      nowMs: 50_000,
+    });
+    // Next turn: inline <molt-nudge> removed AND omp sets prunedAt on trBase -> ZERO drift!
+    const trPruned: AgentMessage = {
+      role: "toolResult",
+      toolCallId: "tc1",
+      toolName: "read",
+      content: [{ type: "text", text: "[m0005] [superseded]" }],
+      prunedAt: 55_000,
+      timestamp: 1006,
+    };
+    ledger.recordOutboundContext([...stablePrefix, trPruned], model, 60_000);
+    ledger.recordTurnUsage({
+      usage: { input: 500, cacheRead: 61_000, cacheWrite: 0, output: 20, totalTokens: 61_520 },
+      modelKey: model,
+      nowMs: 60_000,
+    });
+    expect(ledger.getHealthAlert()).toBeNull();
+
+    // --- Part C: Prefix unchanged, yet cacheRead freezes at 58,240 for 3 fast turns -> cache_frozen alert ---
+    const frozenMsgs = [...stablePrefix, trPruned];
+    for (let k = 0; k < 4; k++) {
+      frozenMsgs.push({
+        role: "assistant",
+        content: [{ type: "text", text: `frozen turn ${k}` }],
+        timestamp: 2000 + k,
+      });
+      ledger.recordOutboundContext(frozenMsgs, model, 70_000 + k * 10_000);
+      ledger.recordTurnUsage({
+        usage: {
+          input: 4_000 + k * 2_000,
+          cacheRead: 58_240,
+          cacheWrite: 0,
+          output: 50,
+          totalTokens: 62_290 + k * 2_000,
+        },
+        modelKey: model,
+        nowMs: 70_000 + k * 10_000,
+      });
+      // k=0 establishes baseline cacheRead=58_240; k=1 (streak 1), k=2 (streak 2), k=3 (streak 3 -> alert!)
+      if (k < 3) {
+        expect(ledger.getHealthAlert()).toBeNull();
+      }
+    }
+    const frozenAlert = ledger.getHealthAlert();
+    expect(frozenAlert?.kind).toBe("cache_frozen");
+    expect(frozenAlert?.consecutiveTurns).toBe(3);
+    expect(ledger.consumePendingNotification()).toContain("frozen at 58.2K");
+    expect(ledger.formatHealthAlertBadge()).toContain("cache frozen 58.2K");
+
+    // --- Part D: Idle TTL gap (>2m) resets frozen streak & never falsely alerts ---
+    frozenMsgs.push({ role: "assistant", content: [{ type: "text", text: "after idle" }], timestamp: 2010 });
+    ledger.recordOutboundContext(frozenMsgs, model, 70_000 + 3 * 10_000 + 5 * 60_000);
+    ledger.recordTurnUsage({
+      usage: { input: 60_000, cacheRead: 10_000, cacheWrite: 0, output: 50, totalTokens: 70_050 },
+      modelKey: model,
+      nowMs: 70_000 + 3 * 10_000 + 5 * 60_000,
+    });
+    expect(ledger.getHealthAlert()).toBeNull();
+
+    // --- Part E: Non-caching model (cacheRead === 0 every turn) NEVER triggers frozen/drop alert ---
+    const noCacheLedger = new CacheLedger();
+    noCacheLedger.setSystemPromptHash("SYS");
+    const ncMsgs: AgentMessage[] = [{ role: "user", content: "hi", timestamp: 1 }];
+    for (let k = 0; k < 5; k++) {
+      ncMsgs.push({ role: "assistant", content: [{ type: "text", text: `r${k}` }], timestamp: 2 + k });
+      noCacheLedger.recordOutboundContext(ncMsgs, "nocache/model", 1000 + k * 5000);
+      noCacheLedger.recordTurnUsage({
+        usage: { input: 20_000 + k * 2_000, cacheRead: 0, cacheWrite: 0, output: 50, totalTokens: 20_050 + k * 2_000 },
+        modelKey: "nocache/model",
+        nowMs: 1000 + k * 5000,
+      });
+      expect(noCacheLedger.getHealthAlert()).toBeNull();
+    }
   });
 });

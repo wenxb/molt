@@ -3372,4 +3372,99 @@ describe("molt real omp v19.4.8 E2E & Prompt Cache verification suite", () => {
     },
     60_000
   );
+
+  // =========================================================================
+  // T19: Active cache-health guard (status bar warning + one-shot notify + auto-recovery)
+  // =========================================================================
+  test(
+    "T19: sustained frozen cacheRead surfaces status-bar warning, one-shot toast, /molt cache ALERT, and auto-clears on recovery",
+    async () => {
+      await withSession(
+        {
+          model: "mock-openai/mock-gpt-vision",
+          enableRpcUi: true,
+          workFiles: {
+            "f1.txt": "line1\n",
+            "f2.txt": "line2\n",
+            "f3.txt": "line3\n",
+            "f4.txt": "line4\n",
+            "f5.txt": "line5\n",
+          },
+        },
+        async (session) => {
+          // Turn 1..5 in a single tool loop:
+          // - Req 1: cold start (60K prompt, 0 cached)
+          // - Req 2: baseline cached (62K prompt, 58,240 cached)
+          // - Req 3: frozen #1 (64K prompt, 58,240 cached)
+          // - Req 4: frozen #2 (66K prompt, 58,240 cached)
+          // - Req 5: frozen #3 (68K prompt, 58,240 cached -> ALERT fires!)
+          // - Req 6: frozen #4 (70K prompt, 58,240 cached -> status updates to 4t, NO 2nd toast!)
+          mockServer.enqueue(
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f1.txt" } }],
+              usage: { promptTokens: 60_000, cachedTokens: 0, outputTokens: 20 },
+            },
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f2.txt" } }],
+              usage: { promptTokens: 62_000, cachedTokens: 58_240, outputTokens: 20 },
+            },
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f3.txt" } }],
+              usage: { promptTokens: 64_000, cachedTokens: 58_240, outputTokens: 20 },
+            },
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f4.txt" } }],
+              usage: { promptTokens: 66_000, cachedTokens: 58_240, outputTokens: 20 },
+            },
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f5.txt" } }],
+              usage: { promptTokens: 68_000, cachedTokens: 58_240, outputTokens: 20 },
+            },
+            {
+              text: "Done reading all files.",
+              usage: { promptTokens: 70_000, cachedTokens: 58_240, outputTokens: 20 },
+            }
+          );
+
+          const res = await session.prompt("Read f1..f5");
+
+          // Exactly ONE one-shot warning toast (not spammed on 4th frozen turn!)
+          const cacheWarnings = res.notifications.filter(
+            (n) => n.notifyType === "warning" && n.message.includes("frozen at 58.2K")
+          );
+          expect(cacheWarnings.length).toBe(1);
+          expect(cacheWarnings[0]!.message).toContain("/molt cache");
+
+          // Status bar reflects the active cache frozen warning
+          const moltStatuses = res.statusUpdates
+            .filter((s) => s.statusKey === "molt")
+            .map((s) => s.statusText ?? "");
+          expect(moltStatuses.some((t) => t.includes("cache frozen 58.2K (3t)"))).toBe(true);
+          expect(moltStatuses.at(-1)).toContain("cache frozen 58.2K (4t)");
+
+          // /molt cache surfaces the ALERT line at the top of GRAND LEDGER
+          const cacheRes = await session.runSlashCommand("/molt cache");
+          const cacheText = extractSlashText(cacheRes);
+          expect(cacheText).toContain("ALERT:");
+          expect(cacheText).toContain("frozen at 58.2K");
+
+          // Recovery turn: cacheRead climbs to 69,500 / 71,000 -> warning clears automatically!
+          mockServer.enqueue({
+            text: "Recovered cleanly.",
+            usage: { promptTokens: 71_000, cachedTokens: 69_500, outputTokens: 20 },
+          });
+          const recRes = await session.prompt("Verify recovery");
+          const postStatuses = recRes.statusUpdates
+            .filter((s) => s.statusKey === "molt")
+            .map((s) => s.statusText ?? "");
+          expect(postStatuses.at(-1)).toContain("molt: ready");
+          expect(postStatuses.at(-1)).not.toContain("cache frozen");
+
+          const cacheAfter = await session.runSlashCommand("/molt cache");
+          expect(extractSlashText(cacheAfter)).not.toContain("ALERT:");
+        }
+      );
+    },
+    60_000
+  );
 });

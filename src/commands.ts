@@ -14,9 +14,10 @@ import type {
 
 export function formatStatusBarText(
   branchState: ReplayedBranchState,
-  ctx: ExtensionContext
+  ctx: ExtensionContext,
+  cacheLedger?: CacheLedger
 ): string {
-  const raw = !branchState.enabled
+  const base = !branchState.enabled
     ? "molt: off"
     : branchState.activeBlocks.length === 0
       ? "molt: ready"
@@ -38,9 +39,17 @@ export function formatStatusBarText(
           return `molt: ${branchState.activeBlocks.length}b (${tiers.join(" ")}) -${formatTokens(saved)}`;
         })();
 
+  const alertBadge = branchState.enabled
+    ? cacheLedger?.formatHealthAlertBadge() ?? null
+    : null;
+  const raw = alertBadge ? `${base} ${alertBadge}` : base;
+
   try {
     const fg = ctx.ui?.theme?.fg;
     if (typeof fg === "function") {
+      if (alertBadge) {
+        return fg("warning", raw);
+      }
       return fg(branchState.enabled ? "muted" : "dim", raw);
     }
   } catch {
@@ -51,13 +60,14 @@ export function formatStatusBarText(
 
 export function refreshStatusBar(
   ctx: ExtensionContext,
-  config: MoltConfig
+  config: MoltConfig,
+  cacheLedger?: CacheLedger
 ): void {
   try {
     const branch = ctx.sessionManager.getBranch();
     const { postResetBranch, activeNodes } = extractBranchNodes(branch);
     const branchState = replayBranchState(postResetBranch, activeNodes, config);
-    ctx.ui?.setStatus?.("molt", formatStatusBarText(branchState, ctx));
+    ctx.ui?.setStatus?.("molt", formatStatusBarText(branchState, ctx, cacheLedger));
   } catch {
     // status bar update is best-effort
   }
@@ -186,7 +196,7 @@ export function registerMoltCommand(deps: CommandDeps): void {
         pi.appendEntry(MOLT_CUSTOM_TYPE, entry);
         economics.onManualBlockMutation();
         cacheLedger.registerManualMutation({ blockId: target });
-        refreshStatusBar(ctx, config);
+        refreshStatusBar(ctx, config, cacheLedger);
         emitCommandOutput(
           pi,
           ctx,
@@ -246,7 +256,7 @@ export function registerMoltCommand(deps: CommandDeps): void {
           blockId: target,
           newSummaryTokens: prevRev.summaryTokens,
         });
-        refreshStatusBar(ctx, config);
+        refreshStatusBar(ctx, config, cacheLedger);
         emitCommandOutput(
           pi,
           ctx,
@@ -282,7 +292,7 @@ export function registerMoltCommand(deps: CommandDeps): void {
             });
           }
         }
-        refreshStatusBar(ctx, config);
+        refreshStatusBar(ctx, config, cacheLedger);
         emitCommandOutput(
           pi,
           ctx,

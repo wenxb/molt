@@ -56,7 +56,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
       getConfig,
       economics,
       cacheLedger,
-      onStateMutated: (ctx) => refreshStatusBar(ctx, getConfig(ctx)),
+      onStateMutated: (ctx) => refreshStatusBar(ctx, getConfig(ctx), cacheLedger),
     })
   );
 
@@ -150,7 +150,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
       cacheLedger.recordOutboundContext(messages, modelKey, Date.now(), {
         overheadTokens: cacheLedger.getEstimatedSystemPromptTokens(),
       });
-      refreshStatusBar(ctx, config);
+      refreshStatusBar(ctx, config, cacheLedger);
       return;
     }
 
@@ -219,7 +219,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
       sentAtMs: nowMs,
     });
 
-    refreshStatusBar(ctx, config);
+    refreshStatusBar(ctx, config, cacheLedger);
 
     // L2: explicitly return `{ messages }` while preserving mutated object references (ZYt)
     return { messages: outMessages };
@@ -267,11 +267,21 @@ export default function moltExtension(pi: ExtensionAPI): void {
           ? collectEffectiveFoldBlockIds(branchState)
           : new Set<string>(),
       });
+      if (branchState.enabled) {
+        const alertNotice = cacheLedger.consumePendingNotification();
+        if (alertNotice) {
+          try {
+            ctx.ui?.notify?.(alertNotice, "warning");
+          } catch {
+            // ignore UI errors in headless mode
+          }
+        }
+      }
     } else {
       cacheLedger.clearPendingOutbound();
     }
 
-    refreshStatusBar(ctx, config);
+    refreshStatusBar(ctx, config, cacheLedger);
   });
 
   // ==========================================================================
@@ -314,39 +324,39 @@ export default function moltExtension(pi: ExtensionAPI): void {
   pi.on("session_compact", (_event, ctx) => {
     economics.resetForBranchTransition();
     cacheLedger.onBranchTransition();
-    refreshStatusBar(ctx, getConfig(ctx));
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   // ==========================================================================
   // 7. Full Session Lifecycle Hooks (start, switch, branch, tree, clear, shutdown)
   // ==========================================================================
   pi.on("session_start", (_event, ctx) => {
-    refreshStatusBar(ctx, getConfig(ctx));
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   pi.on("session_switch", (_event, ctx) => {
     economics.resetForBranchTransition();
     cacheLedger.reset();
     shakeWarned = false;
-    refreshStatusBar(ctx, getConfig(ctx));
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   pi.on("session_branch", (_event, ctx) => {
     economics.resetForBranchTransition();
     cacheLedger.onBranchTransition();
-    refreshStatusBar(ctx, getConfig(ctx));
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   pi.on("session_tree", (_event, ctx) => {
     economics.resetForBranchTransition();
     cacheLedger.onBranchTransition();
-    refreshStatusBar(ctx, getConfig(ctx));
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   pi.on("session_clear", (_event, ctx) => {
     economics.resetForBranchTransition();
     cacheLedger.reset();
-    refreshStatusBar(ctx, getConfig(ctx));
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   pi.on("session_shutdown", () => {

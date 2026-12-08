@@ -8,6 +8,8 @@ import {
 import type {
   AgentMessage,
   BlockTier,
+  CacheHealthAlert,
+  CachePrefixDriftInfo,
   CacheTurnRecord,
   ContentBlock,
   FoldEconomicsEntry,
@@ -19,10 +21,17 @@ import type {
 
 export const MAX_LEDGER_TURNS = 2_000;
 export const FOLD_COOLING_WINDOW_TURNS = 4;
+export const PREFIX_DRIFT_ALERT_STREAK = 2;
+export const CACHE_FROZEN_ALERT_STREAK = 3;
+export const UPSTREAM_DROP_ALERT_STREAK = 3;
 
 export interface OutboundSignature {
   messageFingerprints: string[];
   messageTokenWeights: number[];
+  messageRoles?: string[];
+  messageIndices?: number[];
+  messagePrunedFlags?: boolean[];
+  segmentTransientFlags?: boolean[];
   systemPromptHash: string;
   overheadTokens?: number;
   transientTailTokens?: number;
@@ -141,6 +150,24 @@ function projectWireMessage(
   return out;
 }
 
+function isStandaloneTransientNudgeMessage(m: AgentMessage): boolean {
+  if (m.role !== "user" || m.synthetic !== true) return false;
+  if (typeof m.content === "string") {
+    return m.content.trimStart().startsWith("<molt-nudge>");
+  }
+  if (Array.isArray(m.content) && m.content.length > 0) {
+    return m.content.every(
+      (b) =>
+        b &&
+        typeof b === "object" &&
+        b.type === "text" &&
+        typeof b.text === "string" &&
+        b.text.trimStart().startsWith("<molt-nudge>")
+    );
+  }
+  return false;
+}
+
 /**
  * F4: Compute pure wire-projected fingerprints immune to omp post-turn runtime metadata
  * (`completedAt`, `contextSnapshot`, `upstreamProvider`, `usage`, `cost`, `disabledFeatures`,
@@ -149,12 +176,25 @@ function projectWireMessage(
  */
 export function computeOutboundFingerprints(
   messages: readonly AgentMessage[]
-): { fingerprints: string[]; weights: number[] } {
+): {
+  fingerprints: string[];
+  weights: number[];
+  roles: string[];
+  indices: number[];
+  prunedFlags: boolean[];
+  transientFlags: boolean[];
+} {
   const fingerprints: string[] = [];
   const weights: number[] = [];
+  const roles: string[] = [];
+  const indices: number[] = [];
+  const prunedFlags: boolean[] = [];
+  const transientFlags: boolean[] = [];
+
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
     if (m.excludeFromContext === true) continue;
+    const isPruned = m.prunedAt !== undefined;
 
     if (
       m.role === "toolResult" &&
@@ -174,18 +214,111 @@ export function computeOutboundFingerprints(
         weights.push(
           Math.max(1, estimateMessageTokens({ ...m, content: baseContent }))
         );
+        roles.push(m.role);
+        indices.push(i);
+        prunedFlags.push(isPruned);
+        transientFlags.push(false);
+
         fingerprints.push(
           fnv1a32(JSON.stringify({ inlineNudge: lastBlock.text }))
         );
         weights.push(Math.max(1, estimateTextTokens(lastBlock.text)));
+        roles.push(m.role);
+        indices.push(i);
+        prunedFlags.push(false);
+        transientFlags.push(true);
         continue;
       }
     }
 
     fingerprints.push(fnv1a32(JSON.stringify(projectWireMessage(m))));
     weights.push(Math.max(1, estimateMessageTokens(m)));
+    roles.push(m.role);
+    indices.push(i);
+    prunedFlags.push(isPruned);
+    transientFlags.push(isStandaloneTransientNudgeMessage(m));
   }
-  return { fingerprints, weights };
+  return { fingerprints, weights, roles, indices, prunedFlags, transientFlags };
+}
+
+/**
+ * Detect unexpected prefix drift between two consecutive outbound snapshots.
+ * - Ignores trailing transient `<molt-nudge>` segments.
+ * - Ignores intentional host pruning where `prunedAt` transitions `false -> true`.
+ * - Reports exact first diverging message index & role (or `system_prompt`).
+ */
+export function detectOutboundPrefixDrift(
+  prev: OutboundSignature | null,
+  curr: OutboundSignature
+): CachePrefixDriftInfo | null {
+  if (!prev) return null;
+
+  const overhead = Math.max(0, curr.overheadTokens ?? prev.overheadTokens ?? 0);
+  const prevTransientFlags = prev.segmentTransientFlags;
+  let prevStableLen = prev.messageFingerprints.length;
+  while (prevStableLen > 0 && prevTransientFlags?.[prevStableLen - 1] === true) {
+    prevStableLen -= 1;
+  }
+
+  let prevStableMessageTokens = 0;
+  for (let i = 0; i < prevStableLen; i++) {
+    prevStableMessageTokens += prev.messageTokenWeights[i] ?? 0;
+  }
+
+  if (prev.systemPromptHash !== curr.systemPromptHash) {
+    return {
+      kind: "system_prompt",
+      matchedTokensBeforeDiff: 0,
+      invalidatedStableTokens: overhead + prevStableMessageTokens,
+    };
+  }
+
+  const minLen = Math.min(prevStableLen, curr.messageFingerprints.length);
+  let matchedTokensBeforeDiff = overhead;
+
+  for (let i = 0; i < minLen; i++) {
+    if (prev.messageFingerprints[i] === curr.messageFingerprints[i]) {
+      matchedTokensBeforeDiff += prev.messageTokenWeights[i] ?? 0;
+      continue;
+    }
+
+    // Intentional omp host prune (`supersedeReads` / `dropUseless`): `prunedAt` flips false -> true
+    if (
+      prev.messagePrunedFlags?.[i] === false &&
+      curr.messagePrunedFlags?.[i] === true
+    ) {
+      return null;
+    }
+
+    let invalidatedStableTokens = 0;
+    for (let k = i; k < prevStableLen; k++) {
+      invalidatedStableTokens += prev.messageTokenWeights[k] ?? 0;
+    }
+    return {
+      kind: "message",
+      messageIndex: curr.messageIndices?.[i] ?? prev.messageIndices?.[i] ?? i,
+      messageRole: curr.messageRoles?.[i] ?? prev.messageRoles?.[i] ?? "unknown",
+      matchedTokensBeforeDiff,
+      invalidatedStableTokens,
+    };
+  }
+
+  // Entire curr is strictly shorter than prev's stable non-transient prefix
+  if (curr.messageFingerprints.length < prevStableLen) {
+    let invalidatedStableTokens = 0;
+    for (let k = minLen; k < prevStableLen; k++) {
+      invalidatedStableTokens += prev.messageTokenWeights[k] ?? 0;
+    }
+    return {
+      kind: "message",
+      messageIndex: prev.messageIndices?.[minLen] ?? minLen,
+      messageRole: prev.messageRoles?.[minLen] ?? "unknown",
+      matchedTokensBeforeDiff,
+      invalidatedStableTokens,
+    };
+  }
+
+  return null;
 }
 
 export function computeWeightedLcpRatio(
@@ -234,6 +367,26 @@ export class CacheLedger {
   private turnCounter = 0;
   private lastSystemPromptHash = "";
   private lastSystemPromptTokens = 0;
+  private seenCacheReadModels = new Set<string>();
+  private consecutiveDriftTurns = 0;
+  private driftSinceTurnSeq = 0;
+  private consecutiveFrozenTurns = 0;
+  private frozenSinceTurnSeq = 0;
+  private consecutiveDropTurns = 0;
+  private dropSinceTurnSeq = 0;
+  private activeHealthAlert: CacheHealthAlert | null = null;
+  private notifiedAlertKey: string | null = null;
+
+  private clearHealthStreaks(): void {
+    this.consecutiveDriftTurns = 0;
+    this.driftSinceTurnSeq = 0;
+    this.consecutiveFrozenTurns = 0;
+    this.frozenSinceTurnSeq = 0;
+    this.consecutiveDropTurns = 0;
+    this.dropSinceTurnSeq = 0;
+    this.activeHealthAlert = null;
+    this.notifiedAlertKey = null;
+  }
 
   public reset(): void {
     this.turns = [];
@@ -244,6 +397,8 @@ export class CacheLedger {
     this.pendingOutbound = null;
     this.branchTransitionPending = false;
     this.turnCounter = 0;
+    this.seenCacheReadModels.clear();
+    this.clearHealthStreaks();
   }
 
   /**
@@ -262,6 +417,7 @@ export class CacheLedger {
     this.prevOutbound = null;
     this.pendingOutbound = null;
     this.branchTransitionPending = true;
+    this.clearHealthStreaks();
     for (const f of this.folds) {
       f.coolingTurnsRemaining = 0;
     }
@@ -300,7 +456,14 @@ export class CacheLedger {
       overheadTokens?: number;
     }
   ): { fingerprints: string[]; systemPromptHash: string } {
-    const { fingerprints, weights } = computeOutboundFingerprints(messages);
+    const {
+      fingerprints,
+      weights,
+      roles,
+      indices,
+      prunedFlags,
+      transientFlags,
+    } = computeOutboundFingerprints(messages);
     const overheadTokens = Math.max(
       0,
       Math.round(opts?.overheadTokens ?? this.lastSystemPromptTokens)
@@ -312,6 +475,10 @@ export class CacheLedger {
     this.pendingOutbound = {
       messageFingerprints: fingerprints,
       messageTokenWeights: weights,
+      messageRoles: roles,
+      messageIndices: indices,
+      messagePrunedFlags: prunedFlags,
+      segmentTransientFlags: transientFlags,
       systemPromptHash: this.lastSystemPromptHash,
       overheadTokens,
       transientTailTokens,
@@ -460,6 +627,9 @@ export class CacheLedger {
       promptTokens,
       Math.max(0, Math.round(usage?.cacheRead ?? 0))
     );
+    if (cacheRead > 0) {
+      this.seenCacheReadModels.add(modelKey);
+    }
     const cacheWrite = Math.max(0, Math.round(usage?.cacheWrite ?? 0));
     const uncachedInput = Math.max(0, Math.round(usage?.input ?? 0));
     const outputTokens = Math.max(0, Math.round(usage?.output ?? 0));
@@ -608,6 +778,112 @@ export class CacheLedger {
       }
     }
 
+    // Active cache-health & prefix-drift guard:
+    // Only evaluate on steady-state same-model turns outside fold/rewrite/branch cooling windows.
+    const inExpectedMutationWindow =
+      prevTurn === null ||
+      prevTurn.modelKey !== modelKey ||
+      wasBranchTransition ||
+      activeCoolingFolds.length > 0 ||
+      activeRewriteCoolings.length > 0;
+
+    let driftInfo: CachePrefixDriftInfo | undefined;
+    if (inExpectedMutationWindow) {
+      this.clearHealthStreaks();
+    } else {
+      const detectedDrift =
+        currOutbound && this.prevOutbound?.modelKey === modelKey
+          ? detectOutboundPrefixDrift(this.prevOutbound, currOutbound)
+          : null;
+
+      if (detectedDrift !== null) {
+        driftInfo = detectedDrift;
+        if (this.consecutiveDriftTurns === 0) {
+          this.driftSinceTurnSeq = turnSeq;
+        }
+        this.consecutiveDriftTurns += 1;
+      } else {
+        this.consecutiveDriftTurns = 0;
+        this.driftSinceTurnSeq = 0;
+      }
+
+      const modelSupportsCache = this.seenCacheReadModels.has(modelKey);
+      const isCacheFrozenTurn =
+        modelSupportsCache &&
+        idleMinutes < 2 &&
+        cacheRead > 0 &&
+        cacheRead === prevTurn.cacheRead &&
+        cacheRead < prevStablePrompt - 1_024 &&
+        promptTokens > prevTurn.promptTokens + 256;
+      if (isCacheFrozenTurn) {
+        if (this.consecutiveFrozenTurns === 0) {
+          this.frozenSinceTurnSeq = turnSeq;
+        }
+        this.consecutiveFrozenTurns += 1;
+      } else {
+        this.consecutiveFrozenTurns = 0;
+        this.frozenSinceTurnSeq = 0;
+      }
+
+      const isSustainedDropTurn =
+        modelSupportsCache &&
+        idleMinutes < 2 &&
+        prevStablePrompt >= 16_000 &&
+        prefixWarmRate < 0.8 &&
+        ttlOrExternal >= Math.max(4_000, prevStablePrompt * 0.15);
+      if (isSustainedDropTurn) {
+        if (this.consecutiveDropTurns === 0) {
+          this.dropSinceTurnSeq = turnSeq;
+        }
+        this.consecutiveDropTurns += 1;
+      } else {
+        this.consecutiveDropTurns = 0;
+        this.dropSinceTurnSeq = 0;
+      }
+
+      if (this.consecutiveDriftTurns >= PREFIX_DRIFT_ALERT_STREAK && driftInfo) {
+        this.activeHealthAlert = {
+          kind: "prefix_drift",
+          consecutiveTurns: this.consecutiveDriftTurns,
+          hitRate,
+          prefixWarmRate,
+          cacheRead,
+          promptTokens,
+          missedExternalTokens: ttlOrExternal,
+          drift: driftInfo,
+          sinceTurnSeq: this.driftSinceTurnSeq,
+          lastTurnSeq: turnSeq,
+        };
+      } else if (this.consecutiveFrozenTurns >= CACHE_FROZEN_ALERT_STREAK) {
+        this.activeHealthAlert = {
+          kind: "cache_frozen",
+          consecutiveTurns: this.consecutiveFrozenTurns,
+          hitRate,
+          prefixWarmRate,
+          cacheRead,
+          promptTokens,
+          missedExternalTokens: ttlOrExternal,
+          sinceTurnSeq: this.frozenSinceTurnSeq,
+          lastTurnSeq: turnSeq,
+        };
+      } else if (this.consecutiveDropTurns >= UPSTREAM_DROP_ALERT_STREAK) {
+        this.activeHealthAlert = {
+          kind: "upstream_cache_drop",
+          consecutiveTurns: this.consecutiveDropTurns,
+          hitRate,
+          prefixWarmRate,
+          cacheRead,
+          promptTokens,
+          missedExternalTokens: ttlOrExternal,
+          sinceTurnSeq: this.dropSinceTurnSeq,
+          lastTurnSeq: turnSeq,
+        };
+      } else {
+        this.activeHealthAlert = null;
+        this.notifiedAlertKey = null;
+      }
+    }
+
     // F5: Only flag genuine cache anomalies (ignore normal large file reads with tiny 30-250 tok
     // block-alignment remainders; require ttlOrExternal >= max(1500, missed * 0.25) for TTL).
     let anomalyReason: string | undefined;
@@ -625,12 +901,29 @@ export class CacheLedger {
         (foldRepay > 0 && foldRepay >= ttlOrExternal)
       ) {
         anomalyReason = `Fold Re-pay (LCP ${(lcpRatio * 100).toFixed(0)}%)`;
+      } else if (driftInfo !== undefined && ttlOrExternal >= Math.max(1_500, missed * 0.25)) {
+        const loc =
+          driftInfo.kind === "system_prompt"
+            ? "systemPrompt"
+            : `msg#${driftInfo.messageIndex} (${driftInfo.messageRole})`;
+        anomalyReason = `Prefix Drift @${loc} (LCP ${(lcpRatio * 100).toFixed(0)}%)`;
       } else if (ttlOrExternal >= Math.max(1_500, missed * 0.25)) {
         anomalyReason =
           idleMinutes >= 1
             ? `Upstream TTL / Host Prune (idle ${idleMinutes.toFixed(1)}m)`
             : `Upstream TTL / Host Prune (LCP ${(lcpRatio * 100).toFixed(0)}%)`;
       }
+    } else if (
+      this.activeHealthAlert?.kind === "prefix_drift" &&
+      driftInfo !== undefined
+    ) {
+      const loc =
+        driftInfo.kind === "system_prompt"
+          ? "systemPrompt"
+          : `msg#${driftInfo.messageIndex} (${driftInfo.messageRole})`;
+      anomalyReason = `Prefix Drift @${loc} (${this.consecutiveDriftTurns}t)`;
+    } else if (this.activeHealthAlert?.kind === "cache_frozen") {
+      anomalyReason = `Cache Frozen at ${formatTokens(cacheRead)} (${this.consecutiveFrozenTurns}t)`;
     }
 
     const record: CacheTurnRecord = {
@@ -652,6 +945,7 @@ export class CacheLedger {
         ttlOrExternal,
       },
       anomalyReason,
+      ...(driftInfo !== undefined ? { driftInfo } : {}),
     };
 
     this.turns.push(record);
@@ -665,6 +959,64 @@ export class CacheLedger {
     }
 
     return record;
+  }
+
+  public getHealthAlert(): CacheHealthAlert | null {
+    return this.activeHealthAlert;
+  }
+
+  /**
+   * Compact status-bar suffix shown when an active cache anomaly alert is present.
+   */
+  public formatHealthAlertBadge(): string | null {
+    const alert = this.activeHealthAlert;
+    if (!alert) return null;
+    const hitPct = (alert.hitRate * 100).toFixed(0);
+    if (alert.kind === "prefix_drift") {
+      const loc =
+        alert.drift?.kind === "system_prompt"
+          ? "sys"
+          : `msg#${alert.drift?.messageIndex ?? "?"}`;
+      return `⚠ cache drift @${loc} (${hitPct}%)`;
+    }
+    if (alert.kind === "cache_frozen") {
+      return `⚠ cache frozen ${formatTokens(alert.cacheRead)} (${alert.consecutiveTurns}t)`;
+    }
+    return `⚠ cache drop ${hitPct}% (${alert.consecutiveTurns}t)`;
+  }
+
+  /**
+   * Format a human-readable single-line description of the active health alert.
+   */
+  public formatHealthAlertMessage(alert: CacheHealthAlert): string {
+    const hitPct = (alert.hitRate * 100).toFixed(1);
+    if (alert.kind === "prefix_drift") {
+      const loc =
+        alert.drift?.kind === "system_prompt"
+          ? "systemPrompt"
+          : `msg #${alert.drift?.messageIndex ?? "?"} (${alert.drift?.messageRole ?? "unknown"})`;
+      return `molt warning: outbound prompt prefix drifted on ${alert.consecutiveTurns} consecutive turns at ${loc} without a fold (cache hit ${hitPct}%). Run /molt cache to inspect.`;
+    }
+    if (alert.kind === "cache_frozen") {
+      return `molt warning: prompt cacheRead stayed frozen at ${formatTokens(alert.cacheRead)} for ${alert.consecutiveTurns} consecutive turns while prompt grew to ${formatTokens(alert.promptTokens)} (${hitPct}% hit, outbound prefix unchanged). Run /molt cache to inspect.`;
+    }
+    return `molt warning: prompt cache hit dropped to ${hitPct}% (${formatTokens(alert.cacheRead)} / ${formatTokens(alert.promptTokens)}) for ${alert.consecutiveTurns} consecutive turns without a fold (outbound prefix unchanged). Run /molt cache to inspect.`;
+  }
+
+  /**
+   * Returns a one-shot warning notification string when a new cache-health alert activates.
+   * Subsequent turns in the same incident return `null` until the alert clears and re-triggers.
+   */
+  public consumePendingNotification(): string | null {
+    const alert = this.activeHealthAlert;
+    if (!alert) return null;
+    const key =
+      alert.kind === "prefix_drift"
+        ? `prefix_drift:${alert.sinceTurnSeq}:${alert.drift?.kind}:${alert.drift?.messageIndex ?? -1}`
+        : `${alert.kind}:${alert.sinceTurnSeq}`;
+    if (this.notifiedAlertKey === key) return null;
+    this.notifiedAlertKey = key;
+    return this.formatHealthAlertMessage(alert);
   }
 
   public getTurns(): readonly CacheTurnRecord[] {
@@ -718,6 +1070,9 @@ export class CacheLedger {
     lines.push(
       `Missed (${formatTokens(totalMissed)}): New Content ${formatTokens(totalNewContent)} | Fold Re-pay ${formatTokens(totalFoldRepay)} | Model Switch ${formatTokens(totalModelSwitch)} | Upstream TTL / Host Prune ${formatTokens(totalTtlOrExternal)}`
     );
+    if (this.activeHealthAlert) {
+      lines.push(`ALERT: ${this.formatHealthAlertMessage(this.activeHealthAlert)}`);
+    }
 
     // ------------------------------------------------------------------------
     // 2. FOLD ECONOMICS

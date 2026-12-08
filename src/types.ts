@@ -603,6 +603,27 @@ export interface CircuitBreakerState {
   rangeFailCounts: Map<string, number>;
 }
 
+export interface CachePrefixDriftInfo {
+  kind: "system_prompt" | "message";
+  messageIndex?: number;
+  messageRole?: string;
+  matchedTokensBeforeDiff: number;
+  invalidatedStableTokens: number;
+}
+
+export interface CacheHealthAlert {
+  kind: "prefix_drift" | "cache_frozen" | "upstream_cache_drop";
+  consecutiveTurns: number;
+  hitRate: number;
+  prefixWarmRate: number;
+  cacheRead: number;
+  promptTokens: number;
+  missedExternalTokens: number;
+  drift?: CachePrefixDriftInfo;
+  sinceTurnSeq: number;
+  lastTurnSeq: number;
+}
+
 export interface CacheTurnRecord {
   turnSeq: number;
   timestamp: number;
@@ -622,6 +643,7 @@ export interface CacheTurnRecord {
     ttlOrExternal: number;
   };
   anomalyReason?: string;
+  driftInfo?: CachePrefixDriftInfo;
 }
 
 export interface FoldEconomicsEntry {
