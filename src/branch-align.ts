@@ -498,12 +498,19 @@ function messagesMatchNode(
   return false;
 }
 
+function isPersistableTailPromptMessage(msg: AgentMessage): boolean {
+  return isHumanUserMessage(msg) || msg.role === "fileMention";
+}
+
 /**
  * Forward-tolerant two-pointer alignment between live `event.messages` and persisted branch nodes.
  * - Symmetrically skips `excludeFromContext: true` and hidden/empty custom messages.
  * - Allows branch pointer `j` to advance past nodes stripped by omp's `jp()` on resume/tree nav.
  * - Detects Live Steering isolated subarrays without length assumptions.
- * - Assigns stable monotonic `mXXXX` to Turn 0 / unpersisted tail messages.
+ * - Assigns stable monotonic `mXXXX` ONLY to persistable Turn 0 / tail user-prompt messages
+ *   (strictly after the last matched persisted node). Mid-history or ephemeral agent/developer
+ *   injections (e.g. omp unexpected-stop-retry / empty-stop-retry) are left with `ref: undefined`
+ *   so their text never mutates as `allNodes.length` grows across turns (preventing prefix cache busting).
  */
 export function alignMessagesWithBranch(
   eventMessages: readonly AgentMessage[],
@@ -550,7 +557,7 @@ export function alignMessagesWithBranch(
   const slots: AlignedSlot[] = [];
   let j = 0;
   let matchedCount = 0;
-  let unpersistedOffset = 0;
+  let lastMatchedSlotIdx = -1;
 
   for (let i = 0; i < eventMessages.length; i++) {
     const msg = eventMessages[i]!;
@@ -598,6 +605,7 @@ export function alignMessagesWithBranch(
       const node = activeNodes[matchedIdx]!;
       j = matchedIdx + 1;
       matchedCount += 1;
+      lastMatchedSlotIdx = slots.length;
       slots.push({
         msgIndex: i,
         message: msg,
@@ -607,15 +615,31 @@ export function alignMessagesWithBranch(
         entryId: node.entryId,
       });
     } else {
-      // Unpersisted message (e.g. Turn 0 prompt / unpersisted tail)
-      unpersistedOffset += 1;
-      const tempSeq = allNodes.length + unpersistedOffset;
+      // Unpersisted message: temporary ref assignment is deferred until we know
+      // whether this slot sits strictly in the unpersisted tail (after lastMatchedSlotIdx).
       slots.push({
         msgIndex: i,
         message: msg,
         kind: "unpersisted",
-        ref: formatRef(tempSeq),
       });
+    }
+  }
+
+  // Assign stable monotonic `mXXXX` ONLY to persistable tail user-prompt messages
+  // (Turn 0 prompt / steering / fileMention strictly after the last matched persisted node).
+  // Never assign shifting refs to mid-history unpersisted messages or ephemeral agent/developer
+  // injections (e.g., omp unexpected-stop-retry / empty-stop-retry / malformed-function-call-retry),
+  // which are never persisted to sessionManager and would otherwise get a brand-new `[mXXXX]`
+  // prefix on every single turn and bust the LLM prefix cache from that message onward.
+  let unpersistedOffset = 0;
+  for (let sIdx = lastMatchedSlotIdx + 1; sIdx < slots.length; sIdx++) {
+    const slot = slots[sIdx]!;
+    if (
+      slot.kind === "unpersisted" &&
+      isPersistableTailPromptMessage(slot.message)
+    ) {
+      unpersistedOffset += 1;
+      slot.ref = formatRef(allNodes.length + unpersistedOffset);
     }
   }
 

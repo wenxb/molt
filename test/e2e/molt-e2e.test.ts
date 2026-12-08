@@ -3272,4 +3272,104 @@ describe("molt real omp v19.4.8 E2E & Prompt Cache verification suite", () => {
     },
     60_000
   );
+
+  // =========================================================================
+  // T18: omp unexpected-stop-retry (unpersisted developer injection) prefix stability
+  // =========================================================================
+  test(
+    "T18: unpersisted omp unexpected-stop-retry developer injection never mutates prefix across subsequent turns",
+    async () => {
+      await withSession(
+        {
+          model: "mock-openai/deepseek-mock-reasoner",
+          workFiles: {
+            "a.txt": "alpha\n",
+            "b.txt": "beta\n",
+            "c.txt": "gamma\n",
+          },
+        },
+        async (session) => {
+          // Turn 1: read a.txt -> thinking-only stop (triggers omp unexpected-stop-retry,
+          // which appends an unpersisted role:"developer" message in memory!) -> read b.txt -> read c.txt -> final text.
+          mockServer.enqueue(
+            {
+              reasoningContent: "start reading a.txt",
+              toolCalls: [{ name: "read", arguments: { path: "a.txt" } }],
+              usage: { promptTokens: 2000, cachedTokens: 0, outputTokens: 20 },
+            },
+            {
+              // Empty thinking-only stop! Triggers omp's unexpected-stop-retry injection!
+              reasoningContent: "[reasoning unavailable]",
+              usage: { promptTokens: 2200, cachedTokens: 2000, outputTokens: 5 },
+            },
+            {
+              reasoningContent: "The user wants me to continue.",
+              toolCalls: [{ name: "read", arguments: { path: "b.txt" } }],
+              usage: { promptTokens: 2300, cachedTokens: 2200, outputTokens: 20 },
+            },
+            {
+              reasoningContent: "Now reading c.txt.",
+              toolCalls: [{ name: "read", arguments: { path: "c.txt" } }],
+              usage: { promptTokens: 2500, cachedTokens: 2300, outputTokens: 20 },
+            },
+            {
+              text: "Finished reading a, b, c.",
+              usage: { promptTokens: 2700, cachedTokens: 2500, outputTokens: 20 },
+            }
+          );
+
+          await session.prompt("Read a.txt, b.txt, and c.txt");
+
+          // Verify unexpected-stop-retry actually fired and injected <system-injection>
+          expect(mockServer.requests.length).toBeGreaterThanOrEqual(5);
+          const reqRetry = mockServer.requests[2]!;
+          const reqAfter1 = mockServer.requests[3]!;
+          const reqAfter2 = mockServer.requests[4]!;
+
+          const retryMsgs = inspectWireMessages(reqRetry);
+          const injectionIdx = retryMsgs.findIndex((m) =>
+            m.text.includes("<system-injection>")
+          );
+          expect(injectionIdx).toBeGreaterThan(0);
+          // Unpersisted developer injection MUST NOT be stamped with [mXXXX]!
+          expect(retryMsgs[injectionIdx]!.text).not.toMatch(/^\[m\d+\]/);
+
+          // Prefix through the unpersisted injection MUST stay 100% byte-identical across turns!
+          assertPrefixByteIdentical(reqRetry, reqAfter1, retryMsgs.length, {
+            label: "T18 retry -> after1",
+          });
+          assertPrefixByteIdentical(
+            reqAfter1,
+            reqAfter2,
+            inspectWireMessages(reqAfter1).length,
+            { label: "T18 after1 -> after2" }
+          );
+
+          // Turn 2: new human prompt + tool call -> new human prompt's ref MUST also match Turn 0 -> Turn 1!
+          mockServer.enqueue(
+            {
+              reasoningContent: "second prompt",
+              toolCalls: [{ name: "read", arguments: { path: "a.txt" } }],
+              usage: { promptTokens: 2900, cachedTokens: 2700, outputTokens: 20 },
+            },
+            {
+              text: "Second turn done.",
+              usage: { promptTokens: 3100, cachedTokens: 2900, outputTokens: 20 },
+            }
+          );
+          await session.prompt("Follow-up check");
+
+          const reqUserT0 = mockServer.requests[5]!;
+          const reqUserT1 = mockServer.requests[6]!;
+          assertPrefixByteIdentical(
+            reqUserT0,
+            reqUserT1,
+            inspectWireMessages(reqUserT0).length,
+            { label: "T18 new-user T0 -> T1 with prior unpersisted dev injection" }
+          );
+        }
+      );
+    },
+    60_000
+  );
 });

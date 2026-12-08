@@ -46,6 +46,8 @@ export interface MockResponseSpec {
   responseHeaders?: Record<string, string>;
   /** Assistant text response. */
   text?: string;
+  /** Optional reasoning_content delta (OpenAI completions reasoning models, e.g. DeepSeek). */
+  reasoningContent?: string;
   /** Tool calls to emit in this assistant turn (single or parallel). */
   toolCalls?: MockToolCallSpec[];
   /** Custom token usage to report on the wire. */
@@ -126,6 +128,25 @@ function buildOpenAICompletionsSSE(
   };
 
   let sentRole = false;
+  if (spec.reasoningContent !== undefined && spec.reasoningContent.length > 0) {
+    pushChunk({
+      id,
+      object: "chat.completion.chunk",
+      created,
+      model,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            ...(sentRole ? {} : { role: "assistant" }),
+            reasoning_content: spec.reasoningContent,
+          },
+          finish_reason: null,
+        },
+      ],
+    });
+    sentRole = true;
+  }
   if (spec.text !== undefined && spec.text.length > 0) {
     pushChunk({
       id,
@@ -135,7 +156,10 @@ function buildOpenAICompletionsSSE(
       choices: [
         {
           index: 0,
-          delta: { role: "assistant", content: spec.text },
+          delta: {
+            ...(sentRole ? {} : { role: "assistant" }),
+            content: spec.text,
+          },
           finish_reason: null,
         },
       ],
@@ -514,6 +538,40 @@ export class MockLLMServer {
         request.headers.forEach((v, k) => {
           headers[k.toLowerCase()] = v;
         });
+
+        // Answer omp's localhost reasoning capability probe ("What is 17 times 23?")
+        // transparently without consuming test queue items or polluting `this.requests`.
+        if (
+          Array.isArray(body.messages) &&
+          body.messages.length === 1 &&
+          typeof (body.messages[0] as Record<string, unknown>)?.content === "string" &&
+          String((body.messages[0] as Record<string, unknown>).content).includes(
+            "17 times 23"
+          )
+        ) {
+          const probeSse = buildOpenAICompletionsSSE(
+            {
+              seq: 0,
+              timestamp: Date.now(),
+              protocol: "openai-completions",
+              method: request.method,
+              path: url.pathname,
+              headers,
+              body,
+              rawBody,
+            },
+            { text: "391", usage: { promptTokens: 16, cachedTokens: 0, outputTokens: 2 } },
+            0
+          );
+          return new Response(probeSse, {
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-cache",
+              connection: "keep-alive",
+            },
+          });
+        }
 
         const seq = ++this.reqSeq;
         const protocol = detectProtocol(url.pathname);
