@@ -230,6 +230,7 @@ export class CacheLedger {
   private lastMutationTurnByBlock = new Map<string, number>();
   private prevOutbound: OutboundSignature | null = null;
   private pendingOutbound: OutboundSignature | null = null;
+  private branchTransitionPending = false;
   private turnCounter = 0;
   private lastSystemPromptHash = "";
   private lastSystemPromptTokens = 0;
@@ -241,7 +242,32 @@ export class CacheLedger {
     this.lastMutationTurnByBlock.clear();
     this.prevOutbound = null;
     this.pendingOutbound = null;
+    this.branchTransitionPending = false;
     this.turnCounter = 0;
+  }
+
+  /**
+   * Discard uncommitted outbound signature when a turn aborts or fails with an upstream error.
+   */
+  public clearPendingOutbound(): void {
+    this.pendingOutbound = null;
+  }
+
+  /**
+   * Re-anchor outbound LCP & cooling state across `/rewind` (`session_tree`), `/fork` (`session_branch`),
+   * or manual `/compact` (`session_compact`) so pre-jump prompt sizes and abandoned cooling windows
+   * never misattribute post-jump misses to dead folds or fake Upstream TTL alerts.
+   */
+  public onBranchTransition(): void {
+    this.prevOutbound = null;
+    this.pendingOutbound = null;
+    this.branchTransitionPending = true;
+    for (const f of this.folds) {
+      f.coolingTurnsRemaining = 0;
+    }
+    for (const rc of this.rewriteCoolings) {
+      rc.coolingTurnsRemaining = 0;
+    }
   }
 
   public setSystemPromptHash(systemPrompt: string | string[] | undefined): void {
@@ -373,6 +399,34 @@ export class CacheLedger {
   }
 
   /**
+   * Register a manual `/molt undo` (restoring `newSummaryTokens`), `/molt drop`, or `/molt toggle`
+   * executed between turns (when `this.turnCounter` is already the last completed turn `T`)
+   * so the immediate next turn (`T + 1`) attributes its prefix re-pay to `foldRepay` instead of `ttlOrExternal`.
+   */
+  public registerManualMutation(params: {
+    blockId: string;
+    newSummaryTokens?: number;
+  }): void {
+    const mutatedTurnSeq = this.turnCounter;
+    const existing = this.folds.find((f) => f.blockId === params.blockId);
+    if (params.newSummaryTokens !== undefined && existing) {
+      existing.summaryTokensSigma = params.newSummaryTokens;
+      existing.coolingTurnsRemaining = FOLD_COOLING_WINDOW_TURNS;
+      this.lastMutationTurnByBlock.set(params.blockId, mutatedTurnSeq);
+      return;
+    }
+    if (existing) {
+      existing.coolingTurnsRemaining = 0;
+    }
+    this.rewriteCoolings.push({
+      blockId: params.blockId,
+      mutatedTurnSeq,
+      coolingTurnsRemaining: FOLD_COOLING_WINDOW_TURNS,
+      seenPostMutationTurn: false,
+    });
+  }
+
+  /**
    * Reconcile real upstream usage at `turn_end`.
    * Strict conservation identity (v2.1 §3):
    *   cacheRead + newContent + foldRepay + modelSwitch + ttlOrExternal === prompt_t
@@ -380,11 +434,15 @@ export class CacheLedger {
   public recordTurnUsage(params: {
     usage: MessageUsage | undefined;
     modelKey: string;
+    effectiveFoldIds?: ReadonlySet<string>;
     nowMs?: number;
   }): CacheTurnRecord | null {
-    const { usage, modelKey, nowMs = Date.now() } = params;
+    const { usage, modelKey, effectiveFoldIds, nowMs = Date.now() } = params;
     const promptTokens = extractPromptTokensFromUsage(usage);
     if (promptTokens <= 0) return null;
+
+    const wasBranchTransition = this.branchTransitionPending;
+    this.branchTransitionPending = false;
 
     this.turnCounter += 1;
     const turnSeq = this.turnCounter;
@@ -414,8 +472,12 @@ export class CacheLedger {
     let modelSwitch = 0;
     let ttlOrExternal = 0;
 
+    const isFoldEffective = (f: FoldEconomicsEntry): boolean =>
+      effectiveFoldIds === undefined || effectiveFoldIds.has(f.blockId);
+
     // Active cooling folds & rewrites created BEFORE this turn (post-mutation turns)
     const activeCoolingFolds = this.folds.filter((f) => {
+      if (!isFoldEffective(f)) return false;
       const lastMut = this.lastMutationTurnByBlock.get(f.blockId) ?? f.foldTurnSeq;
       return f.foldTurnSeq < turnSeq && lastMut < turnSeq && f.coolingTurnsRemaining > 0;
     });
@@ -442,6 +504,8 @@ export class CacheLedger {
 
     if (prevTurn === null || prevTurn.modelKey !== modelKey) {
       modelSwitch = missed;
+    } else if (wasBranchTransition) {
+      newContent = missed;
     } else {
       // F3 Part 3: Deduct previous turn's transient tail tokens (nudge / active-tail compress carrier)
       // from prevTurn.promptTokens so their removal is not misattributed to Upstream TTL.
@@ -463,8 +527,15 @@ export class CacheLedger {
       }
     }
 
-    // Update all folds created prior to this turn
-    const postFolds = this.folds.filter((f) => f.foldTurnSeq < turnSeq);
+    // Update all folds created prior to this turn whose token reduction remains in effect on this branch
+    const postFolds = this.folds.filter(
+      (f) => f.foldTurnSeq < turnSeq && isFoldEffective(f)
+    );
+    for (const f of this.folds) {
+      if (f.foldTurnSeq < turnSeq && !isFoldEffective(f)) {
+        f.coolingTurnsRemaining = 0;
+      }
+    }
     if (activeCoolingFolds.length > 0 && foldRepay > 0) {
       const totalSourceWeight = activeCoolingFolds.reduce(
         (acc, f) => acc + Math.max(1, f.sourceTokensS),

@@ -185,6 +185,7 @@ export function registerMoltCommand(deps: CommandDeps): void {
         };
         pi.appendEntry(MOLT_CUSTOM_TYPE, entry);
         economics.onManualBlockMutation();
+        cacheLedger.registerManualMutation({ blockId: target });
         refreshStatusBar(ctx, config);
         emitCommandOutput(
           pi,
@@ -241,6 +242,10 @@ export function registerMoltCommand(deps: CommandDeps): void {
         };
         pi.appendEntry(MOLT_CUSTOM_TYPE, entry);
         economics.onManualBlockMutation();
+        cacheLedger.registerManualMutation({
+          blockId: target,
+          newSummaryTokens: prevRev.summaryTokens,
+        });
         refreshStatusBar(ctx, config);
         emitCommandOutput(
           pi,
@@ -267,6 +272,16 @@ export function registerMoltCommand(deps: CommandDeps): void {
         };
         pi.appendEntry(MOLT_CUSTOM_TYPE, entry);
         economics.onManualBlockMutation();
+        if (branchState.activeBlocks.length === 0) {
+          cacheLedger.registerManualMutation({ blockId: "__toggle__" });
+        } else {
+          for (const activeBlk of branchState.activeBlocks) {
+            cacheLedger.registerManualMutation({
+              blockId: activeBlk.blockId,
+              ...(nextEnabled ? { newSummaryTokens: activeBlk.summaryTokens } : {}),
+            });
+          }
+        }
         refreshStatusBar(ctx, config);
         emitCommandOutput(
           pi,

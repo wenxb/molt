@@ -280,7 +280,7 @@ export function replayBranchState(
     if (m.role !== "assistant") continue;
     if (m.stopReason === "error" || m.stopReason === "aborted") continue;
     if (m.retryRecovery === true) continue;
-    if (getPureCompressCarrierCallId(m, consumedCompressCallIds) !== null) {
+    if (getPureCompressCallId(m) !== null) {
       continue;
     }
     qualifyingAssistantIndices.push(idx);
@@ -337,6 +337,47 @@ export function replayBranchState(
     nextBlockSeq: maxBlockNum + 1,
     totalAssistantTurns: qualifyingAssistantIndices.length,
   };
+}
+
+/**
+ * Collect block IDs whose token reduction is currently in effect in the active window:
+ * every active block plus any ancestor blocks superseded into an active block.
+ * Excludes blocks that were manually `/molt drop`ped, swept outside manual `/compact`, or erased by `/rewind`.
+ */
+export function collectEffectiveFoldBlockIds(
+  branchState: ReplayedBranchState
+): Set<string> {
+  const effective = new Set<string>();
+  for (const b of branchState.activeBlocks) {
+    effective.add(b.blockId);
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const bid of [...effective]) {
+      const blk = branchState.blocks.get(bid);
+      if (blk) {
+        for (const childId of blk.directBlockIds) {
+          if (branchState.blocks.has(childId) && !effective.has(childId)) {
+            effective.add(childId);
+            changed = true;
+          }
+        }
+      }
+    }
+    for (const blk of branchState.blocks.values()) {
+      if (
+        !effective.has(blk.blockId) &&
+        blk.retiredReason === "superseded" &&
+        typeof blk.supersededBy === "string" &&
+        effective.has(blk.supersededBy)
+      ) {
+        effective.add(blk.blockId);
+        changed = true;
+      }
+    }
+  }
+  return effective;
 }
 
 // ============================================================================

@@ -48,6 +48,7 @@ export const MAX_SUMMARY_CHARS = 20_000;
 export const MIN_SINGLE_SUMMARY_CHARS = 50;
 export const MIN_BATCH_ITEM_CHARS = 20;
 export const MIN_BATCH_TOTAL_CHARS = 50;
+export const SUMMARY_FRAMING_FLOOR_TOKENS = 250;
 
 export interface ParsedCompressSection {
   rawHeader: string;
@@ -570,7 +571,7 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
         activeNodes,
         branchState.activeBlocks
       );
-      const { resultByCallId } = buildToolTurnGroups(activeNodes);
+      const { groupByNodeIndex, resultByCallId } = buildToolTurnGroups(activeNodes);
       const elidedIndices = getElidedCarrierNodeIndices(
         activeNodes,
         branchState.consumedCompressCallIds,
@@ -877,12 +878,12 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
             validated.startIdx,
             validated.endIdx + 1
           );
-          const effectiveEntryIds = sliceNodes.map((n) => n.entryId);
-
+          const effectiveEntryIds: string[] = [];
           const directNodes = [];
           for (let k = validated.startIdx; k <= validated.endIdx; k++) {
             if (elidedIndices.has(k)) continue;
             const n = activeNodes[k]!;
+            effectiveEntryIds.push(n.entryId);
             if (!enclosedEntrySet.has(n.entryId)) {
               directNodes.push(n);
             }
@@ -1030,23 +1031,31 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
           }
 
           const gapNodes = [];
+          const effectiveEntryIds: string[] = [];
           for (let k = firstSpan.startIdx; k <= lastSpan.endIdx; k++) {
-            if (coveredBySliceBlocks.has(k)) continue;
-            if (elidedIndices.has(k)) continue; // keep in effectiveEntryIds, exclude elided pure compress carriers from gapNodes/tokens
+            if (elidedIndices.has(k)) continue;
             const node = activeNodes[k]!;
+            effectiveEntryIds.push(node.entryId);
+            if (coveredBySliceBlocks.has(k)) continue;
             if (protection.protectedEntryIds.has(node.entryId)) {
               return fail(
                 `Distillation range "${sec.startToken}..${sec.endToken}" spans across protected unfolded message ${node.ref}. Split around ${node.ref}.`
               );
             }
+            const g = groupByNodeIndex.get(k);
+            if (
+              g &&
+              g.allIndices.some(
+                (gi) => gi < firstSpan.startIdx || gi > lastSpan.endIdx
+              )
+            ) {
+              return fail(
+                `Distillation range "${sec.startToken}..${sec.endToken}" splits a tool-call turn at unfolded message ${node.ref}.`
+              );
+            }
             gapNodes.push(node);
           }
 
-          const spanSliceNodes = activeNodes.slice(
-            firstSpan.startIdx,
-            lastSpan.endIdx + 1
-          );
-          const effectiveEntryIds = spanSliceNodes.map((n) => n.entryId);
           const directBlockIds = slice.map((b) => b.blockId);
           const directEntryIds = gapNodes.map((n) => n.entryId);
 
@@ -1179,14 +1188,39 @@ export function createCompressTool(deps: CompressToolDeps): ToolDefinition {
         return prefixTokensX;
       };
 
+      // Pre-validate against bloated summaries (rawSummaryTokens >= max(sourceTokens, SUMMARY_FRAMING_FLOOR_TOKENS))
+      // before mutating ledger or branch, while exempting fixed framing (<250 tok) and auto-embedded MEDIA REFS.
+      const preparedNewBlocks: Array<{
+        pb: PlannedNewBlock;
+        finalSummary: string;
+        summaryTokens: number;
+      }> = [];
       for (const pb of sortedPlanned) {
-        const blockId = formatBlockId(nextSeq++);
+        const rawSummaryTokens = estimateTextTokens(pb.rawSummary);
+        const maxAllowedRawSummaryTokens = Math.max(
+          pb.sourceTokens,
+          SUMMARY_FRAMING_FLOOR_TOKENS
+        );
+        if (rawSummaryTokens >= maxAllowedRawSummaryTokens) {
+          const spanLabel =
+            pb.tier > 1 && pb.directBlockIds.length > 0
+              ? `${pb.directBlockIds[0]}..${pb.directBlockIds[pb.directBlockIds.length - 1]}`
+              : `${activeNodes[pb.startIdx]!.ref}..${activeNodes[pb.endIdx]!.ref}`;
+          return fail(
+            `Summary for ${spanLabel} (${rawSummaryTokens} tok) is not smaller than source content (${pb.sourceTokens} tok). Fold only larger settled ranges or write a tighter summary.`
+          );
+        }
         const finalSummary = embedMediaRefsInSummary(
           pb.rawSummary,
           pb.mediaRefs,
           pb.mediaImages
         );
         const summaryTokens = estimateTextTokens(finalSummary);
+        preparedNewBlocks.push({ pb, finalSummary, summaryTokens });
+      }
+
+      for (const { pb, finalSummary, summaryTokens } of preparedNewBlocks) {
+        const blockId = formatBlockId(nextSeq++);
         const prefixTokensX = computeOutboundPrefixX(pb.startIdx);
 
         const record: FoldBlockRecord = {

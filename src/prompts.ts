@@ -88,7 +88,7 @@ export function injectStaticDoctrine(
       ? [systemPrompt]
       : [];
 
-  if (sp.includes(STATIC_MOLT_DOCTRINE)) {
+  if (sp.some((s) => s.includes(STATIC_MOLT_DOCTRINE) || s.includes("<molt-instructions>"))) {
     return null;
   }
 

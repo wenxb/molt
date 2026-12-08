@@ -114,6 +114,40 @@ export interface FoldViewResult {
   pairingFallbackTriggered: boolean;
 }
 
+function clonePreservingSymbols<T extends AgentMessage>(msg: T): T {
+  const copy = cloneWithoutSymbols(msg);
+  for (const sym of Object.getOwnPropertySymbols(msg)) {
+    (copy as unknown as Record<symbol, unknown>)[sym] = (
+      msg as unknown as Record<symbol, unknown>
+    )[sym];
+  }
+  return copy;
+}
+
+function restoreMessageInPlace(
+  target: AgentMessage,
+  snapshot: AgentMessage
+): void {
+  for (const key of Object.keys(target)) {
+    delete target[key];
+  }
+  for (const sym of Object.getOwnPropertySymbols(target)) {
+    Reflect.deleteProperty(target, sym);
+  }
+  Object.assign(target, snapshot);
+  for (const sym of Object.getOwnPropertySymbols(snapshot)) {
+    (target as unknown as Record<symbol, unknown>)[sym] = (
+      snapshot as unknown as Record<symbol, unknown>
+    )[sym];
+  }
+}
+
+function stripSymbolsInPlace(target: AgentMessage): void {
+  for (const sym of Object.getOwnPropertySymbols(target)) {
+    Reflect.deleteProperty(target, sym);
+  }
+}
+
 /**
  * Construct the outbound message view in-place from `event.messages`:
  * 1. Replace each active Fold Block's covered span by mutating `o[startIdx]` in-place (preserving `ZYt`).
@@ -182,6 +216,16 @@ export function buildFoldedView(
     if (p.startIdx <= lastOccupiedEnd) continue;
     validPlacements.push(p);
     lastOccupiedEnd = p.endIdx;
+  }
+
+  // Save pre-fold snapshots of anchor messages (preserving ZYt Symbols) before in-place mutation
+  // so Step 5 can fall back cleanly to an unfolded stamped view if a placement ever breaks tool pairing.
+  const preFoldAnchors = new Map<number, AgentMessage>();
+  for (const p of validPlacements) {
+    preFoldAnchors.set(
+      p.startIdx,
+      clonePreservingSymbols(eventMessages[p.startIdx]!)
+    );
   }
 
   // Apply active blocks in-place on o[startIdx] (preserving ZYt)
@@ -396,11 +440,10 @@ export function buildFoldedView(
   // Step 5: O(N) Tool-Pairing I3 safety assertion
   const check = assertValidToolPairing(result);
   if (!check.valid) {
-    // Defensive fallback: if eliding caused an unexpected pairing issue, rebuild without carrier elision
+    // Tier-1 fallback: if carrier elision caused an unexpected pairing issue, rebuild keeping fold blocks without carrier elision
     if (elidedCarrierCallIds.length > 0) {
       const noElisionResult: AgentMessage[] = [];
       for (let i = 0; i < msgCount; i++) {
-        // Keep everything except folded inner spans
         let insideFoldTail = false;
         for (const p of validPlacements) {
           if (i > p.startIdx && i <= p.endIdx) {
@@ -424,15 +467,42 @@ export function buildFoldedView(
         };
       }
     }
+
+    // Tier-2 fallback: restore pre-fold anchor messages in-place (preserving ZYt) and return
+    // the full unfolded, stamped view so molt never introduces an orphan toolCall / toolResult.
+    for (const [anchorIdx, snap] of preFoldAnchors) {
+      restoreMessageInPlace(eventMessages[anchorIdx]!, snap);
+    }
+    const fallbackPrunedEntryIds = new Set<string>();
+    for (const slot of alignment.slots) {
+      if (slot.kind === "matched" || slot.kind === "unpersisted") {
+        if (slot.ref) {
+          stampMessageInPlace(eventMessages[slot.msgIndex]!, slot.ref);
+        }
+        if (
+          slot.kind === "matched" &&
+          slot.entryId &&
+          eventMessages[slot.msgIndex]?.prunedAt !== undefined
+        ) {
+          fallbackPrunedEntryIds.add(slot.entryId);
+        }
+      }
+    }
     return {
-      messages: result,
-      foldedBlockIds,
-      elidedCarrierCallIds,
-      retainedCarrierCallIds,
-      retainedTailCarrierTokens,
-      unfoldedPrunedEntryIds,
+      messages: [...eventMessages],
+      foldedBlockIds: [],
+      elidedCarrierCallIds: [],
+      retainedCarrierCallIds: [],
+      retainedTailCarrierTokens: 0,
+      unfoldedPrunedEntryIds: fallbackPrunedEntryIds,
       pairingFallbackTriggered: true,
     };
+  }
+
+  // Strip ZYt from the discarded `o[i]` slots of active-tail retained carriers so omp's
+  // `emitContext` never re-attaches `ZYt` onto `cloneWithoutSymbols(m)` when `result.length === eventMessages.length`.
+  for (const idx of retainedOrigIndices) {
+    stripSymbolsInPlace(eventMessages[idx]!);
   }
 
   return {

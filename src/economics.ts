@@ -277,6 +277,7 @@ export function discoverDistillationCandidates(params: {
   overheadTokens: number;
   requireOld: boolean;
   relaxedTrigger: boolean;
+  protectedEntryIds?: ReadonlySet<string>;
 }): DistillationCandidate[] {
   const {
     targetTier,
@@ -287,6 +288,7 @@ export function discoverDistillationCandidates(params: {
     overheadTokens,
     requireOld,
     relaxedTrigger,
+    protectedEntryIds,
   } = params;
 
   const sourceTier: BlockTier = targetTier === 2 ? 1 : 2;
@@ -301,17 +303,16 @@ export function discoverDistillationCandidates(params: {
     activeNodes,
     branchState.activeBlocks
   );
-  const { resultByCallId } = buildToolTurnGroups(activeNodes);
+  const { groupByNodeIndex, resultByCallId } = buildToolTurnGroups(activeNodes);
   const elidedIndices = getElidedCarrierNodeIndices(
     activeNodes,
     branchState.consumedCompressCallIds,
     resultByCallId
   );
 
-  // Build contiguous runs of active blocks matching sourceTier (and age === "old" if requireOld)
-  // Note: two active blocks are contiguous on the timeline if no higher-tier block sits between them.
-  // Because activeBlocks is sorted by timeline order, checking consecutive entries in activeBlocks
-  // automatically guarantees no internal higher-tier block sits inside the run!
+  // Build contiguous runs of active blocks matching sourceTier (and age === "old" if requireOld).
+  // Two active blocks are contiguous on the timeline iff no higher-tier block sits between them
+  // AND no protected unfolded message (or tool group leaking outside the span) sits in the gap between them.
   const runs: LiveFoldBlock[][] = [];
   let current: LiveFoldBlock[] = [];
 
@@ -319,6 +320,41 @@ export function discoverDistillationCandidates(params: {
     const matches =
       block.tier === sourceTier && (!requireOld || block.age === "old");
     if (matches) {
+      if (current.length > 0) {
+        const prevBlock = current[current.length - 1]!;
+        const prevSpan = spanByBlockId.get(prevBlock.blockId);
+        const nextSpan = spanByBlockId.get(block.blockId);
+        let gapBlocked = false;
+        if (!prevSpan || !nextSpan || prevSpan.endIdx >= nextSpan.startIdx) {
+          gapBlocked = true;
+        } else {
+          for (let k = prevSpan.endIdx + 1; k < nextSpan.startIdx; k++) {
+            if (elidedIndices.has(k)) continue;
+            const gapNode = activeNodes[k]!;
+            if (protectedEntryIds?.has(gapNode.entryId)) {
+              gapBlocked = true;
+              break;
+            }
+            const g = groupByNodeIndex.get(k);
+            if (
+              g &&
+              g.allIndices.some(
+                (gi) =>
+                  gi < prevSpan.startIdx ||
+                  gi > nextSpan.endIdx ||
+                  Boolean(protectedEntryIds?.has(activeNodes[gi]!.entryId))
+              )
+            ) {
+              gapBlocked = true;
+              break;
+            }
+          }
+        }
+        if (gapBlocked) {
+          if (current.length >= 2) runs.push(current);
+          current = [];
+        }
+      }
       current.push(block);
     } else {
       if (current.length >= 2) runs.push(current);
@@ -330,21 +366,29 @@ export function discoverDistillationCandidates(params: {
   const results: DistillationCandidate[] = [];
 
   for (const run of runs) {
-    const sourceTokens = run.reduce((acc, b) => acc + b.summaryTokens, 0);
-    const meetsTrigger = relaxedTrigger
-      ? sourceTokens >= minSummary
-      : (run.length >= triggerBlocks && sourceTokens >= minSummary) ||
-        sourceTokens >= triggerTokens;
-
-    if (!meetsTrigger) continue;
-
     const firstBlock = run[0]!;
     const lastBlock = run[run.length - 1]!;
     const firstSpan = spanByBlockId.get(firstBlock.blockId);
     const lastSpan = spanByBlockId.get(lastBlock.blockId);
     if (!firstSpan || !lastSpan) continue;
 
-    // Measure X (before firstSpan.startIdx) and T_tail (after lastSpan.endIdx, plus any raw messages between blocks)
+    const blockSummaryTokens = run.reduce((acc, b) => acc + b.summaryTokens, 0);
+    let gapTokens = 0;
+    for (let k = firstSpan.startIdx; k <= lastSpan.endIdx; k++) {
+      if (elidedIndices.has(k)) continue;
+      if (blockByNodeIndex.has(k)) continue;
+      gapTokens += estimateMessageTokens(activeNodes[k]!.message);
+    }
+    const sourceTokens = blockSummaryTokens + gapTokens;
+    const meetsTrigger = relaxedTrigger
+      ? blockSummaryTokens >= minSummary
+      : (run.length >= triggerBlocks && blockSummaryTokens >= minSummary) ||
+        blockSummaryTokens >= triggerTokens;
+
+    if (!meetsTrigger) continue;
+
+    // Measure X (before firstSpan.startIdx) and T_tail (strictly after lastSpan.endIdx;
+    // unprotected gap messages inside [firstSpan.startIdx, lastSpan.endIdx] are absorbed into sourceTokens)
     const runBlockIds = new Set(run.map((b) => b.blockId));
     let prefixTokensX = Math.max(0, overheadTokens);
     let tailTokensT = 0;
@@ -371,9 +415,6 @@ export function discoverDistillationCandidates(params: {
       if (i < firstSpan.startIdx) {
         prefixTokensX += tok;
       } else if (i > lastSpan.endIdx) {
-        tailTokensT += tok;
-      } else {
-        // Unfolded raw message sitting between blocks in the run: absorbed if spanned, else tail
         tailTokensT += tok;
       }
       i += 1;
@@ -494,10 +535,12 @@ export class EconomicsEngine {
   }
 
   /**
-   * Reset baseline when `/molt drop` or `/molt undo` manually alters active blocks.
+   * Reset baseline when `/molt drop`, `/molt undo`, or `/molt toggle` manually alters active blocks.
    */
   public onManualBlockMutation(): void {
     this.billingBaseline = null;
+    this.lastSentSnapshot = null;
+    this.lastTransientNudgeTokens = 0;
     this.awaitingPostFoldUsage = false;
     this.postFoldReanchorState = null;
     this.estimateHoldRounds = 0;
@@ -781,6 +824,7 @@ export class EconomicsEngine {
         overheadTokens: overhead,
         requireOld: true,
         relaxedTrigger: false,
+        protectedEntryIds: protection.protectedEntryIds,
       })
     );
     const strictT2 = filterGuardedDistill(
@@ -793,6 +837,7 @@ export class EconomicsEngine {
         overheadTokens: overhead,
         requireOld: true,
         relaxedTrigger: false,
+        protectedEntryIds: protection.protectedEntryIds,
       })
     );
     const fallbackT3 = filterGuardedDistill(
@@ -805,6 +850,7 @@ export class EconomicsEngine {
         overheadTokens: overhead,
         requireOld: false,
         relaxedTrigger: true,
+        protectedEntryIds: protection.protectedEntryIds,
       })
     );
     const fallbackT2 = filterGuardedDistill(
@@ -817,6 +863,7 @@ export class EconomicsEngine {
         overheadTokens: overhead,
         requireOld: false,
         relaxedTrigger: true,
+        protectedEntryIds: protection.protectedEntryIds,
       })
     );
 

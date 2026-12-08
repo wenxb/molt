@@ -142,6 +142,13 @@ function isLiveBiliDaemonVolatileFile(relPath: string): boolean {
 
 function isLiveExternalOmpVolatileFile(relPath: string): boolean {
   const norm = relPath.replace(/\\/g, "/");
+  if (
+    norm.includes("molt-e2e") ||
+    norm.includes("molt-strace") ||
+    norm.includes("-Code-molt")
+  ) {
+    return false;
+  }
   return (
     norm.endsWith(".db") ||
     norm.endsWith(".db-wal") ||
@@ -152,7 +159,7 @@ function isLiveExternalOmpVolatileFile(relPath: string): boolean {
     norm.startsWith("cache/") ||
     norm === "agent/predict" ||
     norm.startsWith("agent/predict/") ||
-    (norm.startsWith("agent/sessions/") && norm.endsWith(".jsonl"))
+    norm.startsWith("agent/sessions/")
   );
 }
 

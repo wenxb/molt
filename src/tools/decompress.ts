@@ -3,7 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { extractBranchNodes, parseRefNumber } from "../branch-align.ts";
 import { mimeToSafeExtension } from "../media.ts";
-import { buildBlockSpanMap, replayBranchState } from "../state.ts";
+import {
+  buildBlockSpanMap,
+  buildToolTurnGroups,
+  getElidedCarrierNodeIndices,
+  replayBranchState,
+} from "../state.ts";
 import { formatOccurredRange, formatTokens } from "../tokens.ts";
 import type {
   AgentMessage,
@@ -416,6 +421,17 @@ export function createDecompressTool(deps: DecompressToolDeps): ToolDefinition {
       for (let i = 0; i < allNodes.length; i++) {
         allNodeIdxByEntryId.set(allNodes[i]!.entryId, i);
       }
+      const { resultByCallId: allResultByCallId } = buildToolTurnGroups(allNodes);
+      const elidedAllNodeIndices = getElidedCarrierNodeIndices(
+        allNodes,
+        branchState.consumedCompressCallIds,
+        allResultByCallId
+      );
+      const elidedEntryIds = new Set<string>();
+      for (const idx of elidedAllNodeIndices) {
+        const n = allNodes[idx];
+        if (n) elidedEntryIds.add(n.entryId);
+      }
 
       let renderedText = "";
       let sectionLineIndex: Array<{ label: string; startLine: number }> = [];
@@ -438,40 +454,58 @@ export function createDecompressTool(deps: DecompressToolDeps): ToolDefinition {
           };
         }
 
-        // Tiered expansion: T2/T3 with full=false expands direct child block summaries
+        // Tiered expansion: T2/T3 with full=false expands direct child block summaries + direct gap entries in timeline order
         if (block.tier > 1 && !full && block.directBlockIds.length > 0) {
           const chunks: string[] = [
             `=== Decompressed ${block.blockId} (Tier ${block.tier} -> child blocks; pass full=true for raw messages) ===`,
           ];
-          let currentLine = 3;
+          const orderedItems: Array<
+            | { seq: number; kind: "block"; child: LiveFoldBlock }
+            | { seq: number; kind: "entry"; node: BranchMessageNode; nIdx: number }
+          > = [];
           for (const childId of block.directBlockIds) {
             const child = branchState.blocks.get(childId);
             if (!child) continue;
-            const occurred = formatOccurredRange(
-              child.occurredStart,
-              child.occurredEnd
-            );
-            const childText = `[${child.blockId} | Tier ${child.tier} | ${child.startRef}..${child.endRef}${child.topic ? ` | ${child.topic}` : ""} | Occurred: ${occurred} | ${formatTokens(child.compressedTokens)} -> ${formatTokens(child.summaryTokens)} tok]\n${child.summary}`;
-            sectionLineIndex.push({ label: child.blockId, startLine: currentLine });
-            chunks.push(childText);
-            currentLine += childText.split("\n").length + 1;
+            orderedItems.push({
+              seq: parseRefNumber(child.startRef) ?? 0,
+              kind: "block",
+              child,
+            });
           }
-          // Also include any direct gap entries if present
           for (const eid of block.directEntryIds) {
+            if (elidedEntryIds.has(eid)) continue;
             const node = nodeByEntryId.get(eid);
             const nIdx = allNodeIdxByEntryId.get(eid);
             if (!node || nIdx === undefined) continue;
-            const r = renderRawMessageForDecompress(
-              node,
-              nIdx,
-              allNodes,
-              activeBlockByEntryId,
-              deps.exportManager
-            );
-            allExportedImages.push(...r.exportedImages);
-            sectionLineIndex.push({ label: node.ref, startLine: currentLine });
-            chunks.push(r.text);
-            currentLine += r.text.split("\n").length + 1;
+            orderedItems.push({ seq: node.seq, kind: "entry", node, nIdx });
+          }
+          orderedItems.sort((a, b) => a.seq - b.seq);
+
+          let currentLine = 3;
+          for (const item of orderedItems) {
+            if (item.kind === "block") {
+              const child = item.child;
+              const occurred = formatOccurredRange(
+                child.occurredStart,
+                child.occurredEnd
+              );
+              const childText = `[${child.blockId} | Tier ${child.tier} | ${child.startRef}..${child.endRef}${child.topic ? ` | ${child.topic}` : ""} | Occurred: ${occurred} | ${formatTokens(child.compressedTokens)} -> ${formatTokens(child.summaryTokens)} tok]\n${child.summary}`;
+              sectionLineIndex.push({ label: child.blockId, startLine: currentLine });
+              chunks.push(childText);
+              currentLine += childText.split("\n").length + 1;
+            } else {
+              const r = renderRawMessageForDecompress(
+                item.node,
+                item.nIdx,
+                allNodes,
+                activeBlockByEntryId,
+                deps.exportManager
+              );
+              allExportedImages.push(...r.exportedImages);
+              sectionLineIndex.push({ label: item.node.ref, startLine: currentLine });
+              chunks.push(r.text);
+              currentLine += r.text.split("\n").length + 1;
+            }
           }
           renderedText = chunks.join("\n\n");
         } else {
@@ -481,6 +515,7 @@ export function createDecompressTool(deps: DecompressToolDeps): ToolDefinition {
           ];
           let currentLine = 3;
           for (const eid of block.effectiveEntryIds) {
+            if (elidedEntryIds.has(eid)) continue;
             const node = nodeByEntryId.get(eid);
             const nIdx = allNodeIdxByEntryId.get(eid);
             if (!node || nIdx === undefined) continue;

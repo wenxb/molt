@@ -6,7 +6,10 @@ import { EconomicsEngine } from "./economics.ts";
 import { buildFoldedView } from "./fold-view.ts";
 import { injectTransientNudge } from "./nudge.ts";
 import { injectStaticDoctrine } from "./prompts.ts";
-import { replayBranchState } from "./state.ts";
+import {
+  collectEffectiveFoldBlockIds,
+  replayBranchState,
+} from "./state.ts";
 import { estimateMessagesTokens } from "./tokens.ts";
 import { createCompressTool } from "./tools/compress.ts";
 import {
@@ -138,13 +141,20 @@ export default function moltExtension(pi: ExtensionAPI): void {
       config
     );
 
+    const modelKey = buildModelKey(ctx);
+
     if (!branchState.enabled) {
+      economics.billingBaseline = null;
+      economics.lastSentSnapshot = null;
+      economics.lastTransientNudgeTokens = 0;
+      cacheLedger.recordOutboundContext(messages, modelKey, Date.now(), {
+        overheadTokens: cacheLedger.getEstimatedSystemPromptTokens(),
+      });
       refreshStatusBar(ctx, config);
       return;
     }
 
     const view = buildFoldedView(messages, alignment, branchState);
-    const modelKey = buildModelKey(ctx);
     const renderedEstimateBeforeNudge = estimateMessagesTokens(view.messages);
     const stableRenderedEstimate = Math.max(
       0,
@@ -180,8 +190,9 @@ export default function moltExtension(pi: ExtensionAPI): void {
 
     const nowMs = Date.now();
     const overheadTokens =
-      economics.billingBaseline?.overhead ??
-      cacheLedger.getEstimatedSystemPromptTokens();
+      economics.billingBaseline?.modelKey === modelKey
+        ? economics.billingBaseline.overhead
+        : cacheLedger.getEstimatedSystemPromptTokens();
     const transientTailTokens =
       transientNudgeTokens + view.retainedTailCarrierTokens;
 
@@ -221,6 +232,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
     const status = event.status;
     if (typeof status === "number" && status >= 400) {
       economics.onProviderError();
+      cacheLedger.clearPendingOutbound();
     }
   });
 
@@ -232,19 +244,31 @@ export default function moltExtension(pi: ExtensionAPI): void {
     const message = event.message as AgentMessage | undefined;
     const modelKey = buildModelKey(ctx);
 
-    economics.onTurnEnd({
-      message,
-      currentBranchState: branchState,
-      currentLeafId: ctx.sessionManager.getLeafId(),
-      currentModelKey: modelKey,
-    });
+    if (branchState.enabled) {
+      economics.onTurnEnd({
+        message,
+        currentBranchState: branchState,
+        currentLeafId: ctx.sessionManager.getLeafId(),
+        currentModelKey: modelKey,
+      });
+    } else {
+      economics.currentTurnSeq += 1;
+      economics.billingBaseline = null;
+      economics.lastSentSnapshot = null;
+      economics.lastTransientNudgeTokens = 0;
+    }
 
     const stopReason = message?.stopReason;
     if (stopReason !== "error" && stopReason !== "aborted") {
       cacheLedger.recordTurnUsage({
         usage: message?.usage,
         modelKey,
+        effectiveFoldIds: branchState.enabled
+          ? collectEffectiveFoldBlockIds(branchState)
+          : new Set<string>(),
       });
+    } else {
+      cacheLedger.clearPendingOutbound();
     }
 
     refreshStatusBar(ctx, config);
@@ -289,6 +313,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
 
   pi.on("session_compact", (_event, ctx) => {
     economics.resetForBranchTransition();
+    cacheLedger.onBranchTransition();
     refreshStatusBar(ctx, getConfig(ctx));
   });
 
@@ -308,11 +333,13 @@ export default function moltExtension(pi: ExtensionAPI): void {
 
   pi.on("session_branch", (_event, ctx) => {
     economics.resetForBranchTransition();
+    cacheLedger.onBranchTransition();
     refreshStatusBar(ctx, getConfig(ctx));
   });
 
   pi.on("session_tree", (_event, ctx) => {
     economics.resetForBranchTransition();
+    cacheLedger.onBranchTransition();
     refreshStatusBar(ctx, getConfig(ctx));
   });
 

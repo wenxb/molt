@@ -1,5 +1,9 @@
 import { extractBranchNodes } from "../branch-align.ts";
-import { replayBranchState } from "../state.ts";
+import {
+  buildToolTurnGroups,
+  getElidedCarrierNodeIndices,
+  replayBranchState,
+} from "../state.ts";
 import { extractPlainTextFromContent } from "../tokens.ts";
 import type {
   AgentMessage,
@@ -157,12 +161,25 @@ export function createSearchFoldedTool(deps: SearchToolDeps): ToolDefinition {
         }
       }
 
-      // 3. Search raw messages covered by currently active blocks
+      // 3. Search raw messages covered by currently active blocks (excluding elided pure compress carriers)
+      const { resultByCallId } = buildToolTurnGroups(activeNodes);
+      const elidedIndices = getElidedCarrierNodeIndices(
+        activeNodes,
+        branchState.consumedCompressCallIds,
+        resultByCallId
+      );
+      const elidedEntryIds = new Set<string>();
+      for (const idx of elidedIndices) {
+        const n = activeNodes[idx];
+        if (n) elidedEntryIds.add(n.entryId);
+      }
+
       const seenEntryIds = new Set<string>();
       for (const b of branchState.activeBlocks) {
         if (matches.length >= limit) break;
         for (const eid of b.effectiveEntryIds) {
           if (matches.length >= limit) break;
+          if (elidedEntryIds.has(eid)) continue;
           if (seenEntryIds.has(eid)) continue;
           seenEntryIds.add(eid);
           const node = nodeByEntryId.get(eid);
