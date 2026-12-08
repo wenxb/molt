@@ -371,4 +371,87 @@ describe("branch-align.ts", () => {
       ["matched", "m0002"],
     ]);
   });
+
+  test("tail unpersisted async-result custom message & toolResult get exact Turn+1 refs (zero drift), while interrupted-thinking stays unstamped", () => {
+    const u1: AgentMessage = { role: "user", content: "run bg job", timestamp: 1000 };
+    const a1: AgentMessage = {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "tc_bg", name: "bash", arguments: { command: "sleep 1" } }],
+      stopReason: "toolUse",
+      timestamp: 1001,
+    };
+    const tr1: AgentMessage = {
+      role: "toolResult",
+      toolCallId: "tc_bg",
+      toolName: "bash",
+      content: [{ type: "text", text: "[backgrounded]" }],
+      timestamp: 1002,
+    };
+    const asyncRes: AgentMessage = {
+      role: "custom",
+      customType: "async-result",
+      content: "<system-notice>\nBackground job done.\n</system-notice>",
+      display: true,
+      attribution: "agent",
+      timestamp: 1003,
+    };
+
+    // Turn A: omp's async persistence queue (#Ai) has not persisted tr1 & asyncRes yet when emitContext runs
+    const branchA: SessionEntry[] = [
+      msgEntry("e1", null, u1),
+      msgEntry("e2", "e1", a1),
+    ];
+    const msgsA = structuredClone([u1, a1, tr1, asyncRes]);
+    const alignedA = alignMessagesWithBranch(msgsA, branchA);
+    expect(alignedA.slots.map((s) => [s.kind, s.ref])).toEqual([
+      ["matched", "m0001"],
+      ["matched", "m0002"],
+      ["unpersisted", "m0003"],
+      ["unpersisted", "m0004"],
+    ]);
+    const stateA = replayBranchState(alignedA.postResetBranch, alignedA.activeNodes, DEFAULT_CONFIG);
+    const viewA = buildFoldedView(msgsA, alignedA, stateA);
+    expect(viewA.messages[3]!.content).toBe("[m0004] <system-notice>\nBackground job done.\n</system-notice>");
+
+    // Turn B: tr1 & asyncRes are now persisted as m0003 & m0004 -> 100% byte-identical!
+    const branchB: SessionEntry[] = [
+      ...branchA,
+      msgEntry("e3", "e2", tr1),
+      {
+        id: "e4",
+        parentId: "e3",
+        type: "custom_message",
+        customType: "async-result",
+        content: asyncRes.content,
+        display: true,
+        attribution: "agent",
+        timestamp: 1003,
+      },
+    ];
+    const msgsB = structuredClone([u1, a1, tr1, asyncRes]);
+    const alignedB = alignMessagesWithBranch(msgsB, branchB);
+    expect(alignedB.slots.map((s) => [s.kind, s.ref])).toEqual([
+      ["matched", "m0001"],
+      ["matched", "m0002"],
+      ["matched", "m0003"],
+      ["matched", "m0004"],
+    ]);
+    const stateB = replayBranchState(alignedB.postResetBranch, alignedB.activeNodes, DEFAULT_CONFIG);
+    const viewB = buildFoldedView(msgsB, alignedB, stateB);
+    expect(JSON.stringify(viewB.messages[2])).toBe(JSON.stringify(viewA.messages[2]));
+    expect(JSON.stringify(viewB.messages[3])).toBe(JSON.stringify(viewA.messages[3]));
+
+    // Ephemeral `interrupted-thinking` custom message appended by omp without persisting stays unstamped!
+    const interrupted: AgentMessage = {
+      role: "custom",
+      customType: "interrupted-thinking",
+      content: "prior reasoning",
+      display: false,
+      attribution: "agent",
+      timestamp: 1004,
+    };
+    const alignedC = alignMessagesWithBranch([u1, a1, tr1, asyncRes, interrupted], branchB);
+    expect(alignedC.slots[4]?.kind).toBe("unpersisted");
+    expect(alignedC.slots[4]?.ref).toBeUndefined();
+  });
 });

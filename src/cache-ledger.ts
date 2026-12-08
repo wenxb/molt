@@ -1010,10 +1010,7 @@ export class CacheLedger {
   public consumePendingNotification(): string | null {
     const alert = this.activeHealthAlert;
     if (!alert) return null;
-    const key =
-      alert.kind === "prefix_drift"
-        ? `prefix_drift:${alert.sinceTurnSeq}:${alert.drift?.kind}:${alert.drift?.messageIndex ?? -1}`
-        : `${alert.kind}:${alert.sinceTurnSeq}`;
+    const key = `${alert.kind}:${alert.sinceTurnSeq}`;
     if (this.notifiedAlertKey === key) return null;
     this.notifiedAlertKey = key;
     return this.formatHealthAlertMessage(alert);

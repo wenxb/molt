@@ -653,28 +653,46 @@ describe("economics, nudge, cache-ledger", () => {
     const firstToast = ledger.consumePendingNotification();
     expect(firstToast).toContain("msg #2 (developer)");
     expect(firstToast).toContain("/molt cache");
-    // Same incident must NOT spam notification a second time
+    // Same incident must NOT spam notification a second time (even if drift messageIndex shifts!)
     expect(ledger.consumePendingNotification()).toBeNull();
-
-    // Status bar turns warning color with drift badge & /molt cache includes ALERT line
-    const barDrift = formatStatusBarText(fakeBranchState, fakeCtx, ledger);
-    expect(barDrift).toContain("<warning>");
-    expect(barDrift).toContain("cache drift @msg#2");
-    expect(ledger.formatReport(false)).toContain("ALERT:");
-
-    // Turn 4: prefix stabilizes -> alert clears automatically!
     ledger.recordOutboundContext(
       [
         u1,
         a1,
         { role: "developer", content: "[m0112] retry", timestamp: 1002 },
-        { role: "assistant", content: [{ type: "text", text: "step 2" }], timestamp: 1003 },
+        { role: "assistant", content: [{ type: "text", text: "step 2 mutated" }], timestamp: 1003 },
         { role: "assistant", content: [{ type: "text", text: "step 3" }], timestamp: 1004 },
-        { role: "assistant", content: [{ type: "text", text: "step 4" }], timestamp: 1005 },
+        { role: "assistant", content: [{ type: "text", text: "step 3b" }], timestamp: 10045 },
       ],
       model,
-      40_000
+      35_000
     );
+    ledger.recordTurnUsage({
+      usage: { input: 2_200, cacheRead: 58_240, cacheWrite: 0, output: 20, totalTokens: 60_460 },
+      modelKey: model,
+      nowMs: 35_000,
+    });
+    expect(ledger.getHealthAlert()?.consecutiveTurns).toBe(3);
+    expect(ledger.getHealthAlert()?.drift?.messageIndex).toBe(3);
+    expect(ledger.consumePendingNotification()).toBeNull();
+
+    // Status bar turns warning color with drift badge & /molt cache includes ALERT line
+    const barDrift = formatStatusBarText(fakeBranchState, fakeCtx, ledger);
+    expect(barDrift).toContain("<warning>");
+    expect(barDrift).toContain("cache drift @msg#3");
+    expect(ledger.formatReport(false)).toContain("ALERT:");
+
+    // Turn 4: prefix stabilizes -> alert clears automatically!
+    const stablePrefix: AgentMessage[] = [
+      u1,
+      a1,
+      { role: "developer", content: "[m0112] retry", timestamp: 1002 },
+      { role: "assistant", content: [{ type: "text", text: "step 2 mutated" }], timestamp: 1003 },
+      { role: "assistant", content: [{ type: "text", text: "step 3" }], timestamp: 1004 },
+      { role: "assistant", content: [{ type: "text", text: "step 3b" }], timestamp: 10045 },
+      { role: "assistant", content: [{ type: "text", text: "step 4" }], timestamp: 1005 },
+    ];
+    ledger.recordOutboundContext(stablePrefix, model, 40_000);
     ledger.recordTurnUsage({
       usage: { input: 500, cacheRead: 60_500, cacheWrite: 0, output: 20, totalTokens: 61_020 },
       modelKey: model,
@@ -694,14 +712,6 @@ describe("economics, nudge, cache-ledger", () => {
       ],
       timestamp: 1006,
     };
-    const stablePrefix: AgentMessage[] = [
-      u1,
-      a1,
-      { role: "developer", content: "[m0112] retry", timestamp: 1002 },
-      { role: "assistant", content: [{ type: "text", text: "step 2" }], timestamp: 1003 },
-      { role: "assistant", content: [{ type: "text", text: "step 3" }], timestamp: 1004 },
-      { role: "assistant", content: [{ type: "text", text: "step 4" }], timestamp: 1005 },
-    ];
     ledger.recordOutboundContext([...stablePrefix, trBase], model, 50_000, {
       transientTailTokens: 200,
     });

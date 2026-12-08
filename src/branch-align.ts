@@ -498,8 +498,32 @@ function messagesMatchNode(
   return false;
 }
 
+const EPHEMERAL_CUSTOM_TYPES = new Set([
+  ...HIDDEN_CUSTOM_TYPES,
+  "interrupted-thinking",
+  "live-ended",
+  "experimental_context_notes",
+]);
+
 function isPersistableTailPromptMessage(msg: AgentMessage): boolean {
-  return isHumanUserMessage(msg) || msg.role === "fileMention";
+  if (
+    isHumanUserMessage(msg) ||
+    msg.role === "fileMention" ||
+    msg.role === "toolResult"
+  ) {
+    return true;
+  }
+  if (msg.role === "custom" || msg.role === "hookMessage") {
+    if (msg.excludeFromContext === true) return false;
+    if (
+      typeof msg.customType === "string" &&
+      EPHEMERAL_CUSTOM_TYPES.has(msg.customType)
+    ) {
+      return false;
+    }
+    return hasNonEmptyContent(msg.content);
+  }
+  return false;
 }
 
 /**
