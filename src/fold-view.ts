@@ -1,0 +1,327 @@
+import { getPureCompressCarrierCallId } from "./state.ts";
+import { stampMessageInPlace } from "./stamping.ts";
+import { formatOccurredRange, formatTokens } from "./tokens.ts";
+import type {
+  AgentMessage,
+  AlignmentResult,
+  LiveFoldBlock,
+  ReplayedBranchState,
+  ToolCallContentBlock,
+} from "./types.ts";
+
+/**
+ * Render deterministic text for an active Fold Block.
+ * Purely derived from persisted block fields — never reads live messages or Date.now().
+ */
+export function renderFoldBlockText(block: LiveFoldBlock): string {
+  const occurred = formatOccurredRange(block.occurredStart, block.occurredEnd);
+  const topicPart =
+    block.topic && block.topic.trim().length > 0
+      ? ` | ${block.topic.trim()}`
+      : "";
+  const header = `[Folded Context ${block.blockId} | Tier ${block.tier} | ${block.startRef}..${block.endRef}${topicPart} | Occurred: ${occurred} | ${formatTokens(block.compressedTokens)} -> ${formatTokens(block.summaryTokens)} tok]`;
+  const footer = `[End ${block.blockId} — use search_folded or decompress("${block.blockId}") only if exact historical details are needed.]`;
+  return `${header}\n${block.summary}\n${footer}`;
+}
+
+/**
+ * Mutate `anchor` IN-PLACE into a Fold Block so omp's hidden Symbol
+ * `ZYt = Symbol("agent.message.contextHistoryIndex")` is 100% preserved!
+ * - Deletes only own enumerable string keys via `Object.keys(anchor)`.
+ * - Sets fixed `timestamp = block.createdAt` so WeakMap #B hash stabilizes on Turn +2.
+ */
+export function mutateIntoFoldBlockInPlace(
+  anchor: AgentMessage,
+  block: LiveFoldBlock
+): AgentMessage {
+  for (const key of Object.keys(anchor)) {
+    delete (anchor as Record<string, unknown>)[key];
+  }
+  anchor.role = "user";
+  anchor.attribution = "agent";
+  anchor.synthetic = true;
+  anchor.timestamp = block.createdAt;
+  anchor.content = [{ type: "text", text: renderFoldBlockText(block) }];
+  return anchor;
+}
+
+/**
+ * O(N) safety verification for toolCall / toolResult pairing invariant (I3).
+ * Guarantees every toolResult in `messages` pairs with a preceding assistant toolCall,
+ * and every assistant toolCall has its matching toolResult ahead.
+ */
+export function assertValidToolPairing(messages: readonly AgentMessage[]): {
+  valid: boolean;
+  reason?: string;
+} {
+  const pendingCallIds = new Map<string, number>();
+  const seenCallIds = new Set<string>();
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    if (msg.excludeFromContext === true) continue;
+
+    if (msg.role === "assistant" && Array.isArray(msg.content)) {
+      for (const b of msg.content) {
+        if (b && typeof b === "object" && b.type === "toolCall") {
+          const id = (b as ToolCallContentBlock).id;
+          if (typeof id === "string" && id.length > 0) {
+            pendingCallIds.set(id, i);
+            seenCallIds.add(id);
+          }
+        }
+      }
+    } else if (msg.role === "toolResult") {
+      const id = msg.toolCallId;
+      if (typeof id !== "string" || !seenCallIds.has(id)) {
+        return {
+          valid: false,
+          reason: `Orphan toolResult at index ${i} (toolCallId=${String(id)})`,
+        };
+      }
+      pendingCallIds.delete(id);
+    }
+  }
+
+  if (pendingCallIds.size > 0) {
+    const firstOrphan = pendingCallIds.entries().next().value;
+    return {
+      valid: false,
+      reason: `Unanswered toolCall ${firstOrphan?.[0]} at index ${firstOrphan?.[1]}`,
+    };
+  }
+
+  return { valid: true };
+}
+
+export interface FoldViewResult {
+  messages: AgentMessage[];
+  foldedBlockIds: string[];
+  elidedCarrierCallIds: string[];
+  unfoldedPrunedEntryIds: Set<string>;
+  pairingFallbackTriggered: boolean;
+}
+
+/**
+ * Construct the outbound message view in-place from `event.messages`:
+ * 1. Replace each active Fold Block's covered span by mutating `o[startIdx]` in-place (preserving `ZYt`).
+ * 2. Stamp remaining non-folded inbound messages in-place with `[mXXXX] `.
+ * 3. Elide whitelisted pure `compress` carrier pairs `(A, TR)` from all historical folds (with trailing assistant guard).
+ * 4. Run O(N) `assertValidToolPairing` safety net before returning.
+ */
+export function buildFoldedView(
+  eventMessages: AgentMessage[],
+  alignment: AlignmentResult,
+  branchState: ReplayedBranchState
+): FoldViewResult {
+  const msgCount = eventMessages.length;
+  const removed = new Uint8Array(msgCount); // 1 = splice out
+  const foldedAnchorIndices = new Set<number>();
+  const foldedBlockIds: string[] = [];
+
+  // Map entryId -> msgIndex in eventMessages
+  const msgIndexByEntryId = new Map<string, number>();
+  for (const slot of alignment.slots) {
+    if (slot.kind === "matched" && slot.entryId) {
+      msgIndexByEntryId.set(slot.entryId, slot.msgIndex);
+    }
+  }
+
+  // Step 1: Identify active block spans in eventMessages (resolve all spans before mutating)
+  interface BlockPlacement {
+    block: LiveFoldBlock;
+    startIdx: number;
+    endIdx: number;
+  }
+  const placements: BlockPlacement[] = [];
+  for (const block of branchState.activeBlocks) {
+    let minIdx = Number.POSITIVE_INFINITY;
+    let maxIdx = -1;
+
+    for (const eid of block.effectiveEntryIds) {
+      const mIdx = msgIndexByEntryId.get(eid);
+      if (mIdx !== undefined) {
+        if (mIdx < minIdx) minIdx = mIdx;
+        if (mIdx > maxIdx) maxIdx = mIdx;
+      }
+    }
+    // Also check explicit startEntryId / endEntryId
+    const sIdx = msgIndexByEntryId.get(block.startEntryId);
+    const eIdx = msgIndexByEntryId.get(block.endEntryId);
+    if (sIdx !== undefined) {
+      if (sIdx < minIdx) minIdx = sIdx;
+      if (sIdx > maxIdx) maxIdx = sIdx;
+    }
+    if (eIdx !== undefined) {
+      if (eIdx < minIdx) minIdx = eIdx;
+      if (eIdx > maxIdx) maxIdx = eIdx;
+    }
+
+    if (minIdx <= maxIdx && Number.isFinite(minIdx)) {
+      placements.push({ block, startIdx: minIdx, endIdx: maxIdx });
+    }
+  }
+
+  // Sort placements by startIdx and guard against any unexpected overlap
+  placements.sort((a, b) => a.startIdx - b.startIdx);
+  let lastOccupiedEnd = -1;
+  const validPlacements: BlockPlacement[] = [];
+  for (const p of placements) {
+    if (p.startIdx <= lastOccupiedEnd) continue;
+    validPlacements.push(p);
+    lastOccupiedEnd = p.endIdx;
+  }
+
+  // Apply active blocks in-place on o[startIdx] (preserving ZYt)
+  for (const p of validPlacements) {
+    mutateIntoFoldBlockInPlace(eventMessages[p.startIdx]!, p.block);
+    foldedAnchorIndices.add(p.startIdx);
+    foldedBlockIds.push(p.block.blockId);
+    for (let k = p.startIdx + 1; k <= p.endIdx; k++) {
+      removed[k] = 1;
+    }
+  }
+
+  // Step 2: Stamp all non-folded, non-removed messages in-place & collect unfolded pruned entry IDs
+  const unfoldedPrunedEntryIds = new Set<string>();
+  for (const slot of alignment.slots) {
+    if (removed[slot.msgIndex] === 1) continue;
+    if (foldedAnchorIndices.has(slot.msgIndex)) continue;
+    if (slot.kind === "matched" || slot.kind === "unpersisted") {
+      if (slot.ref) {
+        stampMessageInPlace(eventMessages[slot.msgIndex]!, slot.ref);
+      }
+      if (
+        slot.kind === "matched" &&
+        slot.entryId &&
+        eventMessages[slot.msgIndex]?.prunedAt !== undefined
+      ) {
+        unfoldedPrunedEntryIds.add(slot.entryId);
+      }
+    }
+  }
+
+  // Step 3: Elide whitelisted pure `compress` carrier pairs (H1 & M2)
+  const elidedCarrierCallIds: string[] = [];
+  if (branchState.consumedCompressCallIds.size > 0) {
+    const survivingIndices: number[] = [];
+    for (let i = 0; i < msgCount; i++) {
+      if (removed[i] === 0) survivingIndices.push(i);
+    }
+
+    // Build toolResult lookup among surviving indices
+    const survivingToolResultPos = new Map<string, number>();
+    for (let pos = 0; pos < survivingIndices.length; pos++) {
+      const m = eventMessages[survivingIndices[pos]!]!;
+      if (m.role === "toolResult" && typeof m.toolCallId === "string") {
+        survivingToolResultPos.set(m.toolCallId, pos);
+      }
+    }
+
+    const elidedPos = new Set<number>();
+    for (let pos = 0; pos < survivingIndices.length; pos++) {
+      const origIdx = survivingIndices[pos]!;
+      if (foldedAnchorIndices.has(origIdx)) continue;
+      const msg = eventMessages[origIdx]!;
+      const callId = getPureCompressCarrierCallId(
+        msg,
+        branchState.consumedCompressCallIds
+      );
+      if (!callId) continue;
+
+      const resPos = survivingToolResultPos.get(callId);
+      if (resPos === undefined || resPos <= pos) continue;
+      const resMsg = eventMessages[survivingIndices[resPos]!]!;
+      if (resMsg.isError === true) continue;
+
+      // M2 tail assistant guard:
+      // Check if eliding (pos, resPos) would leave the last surviving non-excluded message as role==="assistant"
+      let lastRemainingPos = survivingIndices.length - 1;
+      while (
+        lastRemainingPos >= 0 &&
+        (lastRemainingPos === pos ||
+          lastRemainingPos === resPos ||
+          elidedPos.has(lastRemainingPos) ||
+          eventMessages[survivingIndices[lastRemainingPos]!]?.excludeFromContext === true)
+      ) {
+        lastRemainingPos -= 1;
+      }
+      const isAtVeryEnd =
+        resPos === survivingIndices.length - 1 ||
+        survivingIndices
+          .slice(resPos + 1)
+          .every(
+            (idx, off) =>
+              elidedPos.has(resPos + 1 + off) ||
+              eventMessages[idx]?.excludeFromContext === true
+          );
+      if (
+        isAtVeryEnd &&
+        lastRemainingPos >= 0 &&
+        eventMessages[survivingIndices[lastRemainingPos]!]?.role === "assistant"
+      ) {
+        continue; // Keep carrier pair to avoid dangling trailing assistant
+      }
+
+      elidedPos.add(pos);
+      elidedPos.add(resPos);
+      removed[origIdx] = 1;
+      removed[survivingIndices[resPos]!] = 1;
+      elidedCarrierCallIds.push(callId);
+    }
+  }
+
+  // Step 4: Build resulting message array preserving exact object references (and ZYt Symbols)
+  const result: AgentMessage[] = [];
+  for (let i = 0; i < msgCount; i++) {
+    if (removed[i] === 0) {
+      result.push(eventMessages[i]!);
+    }
+  }
+
+  // Step 5: O(N) Tool-Pairing I3 safety assertion
+  const check = assertValidToolPairing(result);
+  if (!check.valid) {
+    // Defensive fallback: if eliding caused an unexpected pairing issue, rebuild without carrier elision
+    if (elidedCarrierCallIds.length > 0) {
+      const noElisionResult: AgentMessage[] = [];
+      for (let i = 0; i < msgCount; i++) {
+        // Keep everything except folded inner spans
+        let insideFoldTail = false;
+        for (const p of validPlacements) {
+          if (i > p.startIdx && i <= p.endIdx) {
+            insideFoldTail = true;
+            break;
+          }
+        }
+        if (!insideFoldTail) {
+          noElisionResult.push(eventMessages[i]!);
+        }
+      }
+      if (assertValidToolPairing(noElisionResult).valid) {
+        return {
+          messages: noElisionResult,
+          foldedBlockIds,
+          elidedCarrierCallIds: [],
+          unfoldedPrunedEntryIds,
+          pairingFallbackTriggered: true,
+        };
+      }
+    }
+    return {
+      messages: result,
+      foldedBlockIds,
+      elidedCarrierCallIds,
+      unfoldedPrunedEntryIds,
+      pairingFallbackTriggered: true,
+    };
+  }
+
+  return {
+    messages: result,
+    foldedBlockIds,
+    elidedCarrierCallIds,
+    unfoldedPrunedEntryIds,
+    pairingFallbackTriggered: false,
+  };
+}

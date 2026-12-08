@@ -1,0 +1,19 @@
+{
+  "name": "molt",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Native in-process incremental hierarchical context management extension for omp (oh-my-pi)",
+  "main": "src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:unit": "bun test test/unit",
+    "test:e2e": "bun test test/e2e",
+    "test": "bun test"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.8.0"
+  }
+}

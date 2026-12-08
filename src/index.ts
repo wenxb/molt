@@ -1,0 +1,308 @@
+import { alignMessagesWithBranch, extractBranchNodes } from "./branch-align.ts";
+import { CacheLedger } from "./cache-ledger.ts";
+import { refreshStatusBar, registerMoltCommand } from "./commands.ts";
+import { loadConfig } from "./config.ts";
+import { EconomicsEngine } from "./economics.ts";
+import { buildFoldedView } from "./fold-view.ts";
+import { buildTransientNudgeMessage } from "./nudge.ts";
+import { injectStaticDoctrine } from "./prompts.ts";
+import { replayBranchState } from "./state.ts";
+import { estimateMessageTokens, estimateMessagesTokens } from "./tokens.ts";
+import { createCompressTool } from "./tools/compress.ts";
+import {
+  SecureExportManager,
+  createDecompressTool,
+} from "./tools/decompress.ts";
+import { createSearchFoldedTool } from "./tools/search.ts";
+import { createMoltStatusTool } from "./tools/status.ts";
+import type {
+  AgentMessage,
+  ExtensionAPI,
+  ExtensionContext,
+  MoltConfig,
+} from "./types.ts";
+
+function buildModelKey(ctx: ExtensionContext): string {
+  const p = ctx.model?.provider ?? "unknown";
+  const id = ctx.model?.id ?? "unknown";
+  return `${p}/${id}`;
+}
+
+/**
+ * molt — Native in-process incremental hierarchical context manager for omp (oh-my-pi v19.4.8+).
+ */
+export default function moltExtension(pi: ExtensionAPI): void {
+  const economics = new EconomicsEngine();
+  const cacheLedger = new CacheLedger();
+  const exportManager = new SecureExportManager();
+
+  let inAutoCompaction = false;
+  let shakeWarned = false;
+
+  const getConfig = (ctx: ExtensionContext): MoltConfig => {
+    const cwd = ctx.cwd ?? ctx.sessionManager?.getCwd?.() ?? pi.cwd;
+    return loadConfig({ cwd, model: ctx.model }).config;
+  };
+
+  // ==========================================================================
+  // 1. Register 4 Tools (zero-dependency pi.typebox schemas)
+  // ==========================================================================
+  pi.registerTool(
+    createCompressTool({
+      pi,
+      getConfig,
+      economics,
+      cacheLedger,
+      onStateMutated: (ctx) => refreshStatusBar(ctx, getConfig(ctx)),
+    })
+  );
+
+  pi.registerTool(
+    createDecompressTool({
+      pi,
+      getConfig,
+      exportManager,
+    })
+  );
+
+  pi.registerTool(
+    createSearchFoldedTool({
+      pi,
+      getConfig,
+    })
+  );
+
+  pi.registerTool(
+    createMoltStatusTool({
+      pi,
+      getConfig,
+      economics,
+    })
+  );
+
+  // ==========================================================================
+  // 2. Register /molt Command Suite
+  // ==========================================================================
+  registerMoltCommand({
+    pi,
+    getConfig,
+    economics,
+    cacheLedger,
+  });
+
+  // ==========================================================================
+  // 3. Static System Prompt Doctrine Injection (v2.1 §1: before <memories>/<project-context>)
+  // ==========================================================================
+  pi.on("before_agent_start", (event, ctx) => {
+    const config = getConfig(ctx);
+    const branch = ctx.sessionManager.getBranch();
+    const { postResetBranch, activeNodes } = extractBranchNodes(branch);
+    const branchState = replayBranchState(postResetBranch, activeNodes, config);
+
+    const sp = event.systemPrompt as string | string[] | undefined;
+    if (!branchState.enabled) {
+      cacheLedger.setSystemPromptHash(sp);
+      return;
+    }
+
+    const updated = injectStaticDoctrine(sp);
+    if (updated) {
+      cacheLedger.setSystemPromptHash(updated);
+      return { systemPrompt: updated };
+    }
+    cacheLedger.setSystemPromptHash(sp);
+    return;
+  });
+
+  // ==========================================================================
+  // 4. Context View Projection: Align -> Fold (ZYt in-place) -> Stamp -> Elide -> Nudge
+  // ==========================================================================
+  pi.on("context", (event, ctx) => {
+    const messages = event.messages as AgentMessage[] | undefined;
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return;
+    }
+
+    const config = getConfig(ctx);
+    const branch = ctx.sessionManager.getBranch();
+    const alignment = alignMessagesWithBranch(messages, branch);
+
+    // Isolated Live Steering subarray -> passthrough untouched!
+    if (alignment.isLiveSteering) {
+      return;
+    }
+
+    const branchState = replayBranchState(
+      alignment.postResetBranch,
+      alignment.activeNodes,
+      config
+    );
+
+    if (!branchState.enabled) {
+      refreshStatusBar(ctx, config);
+      return;
+    }
+
+    const view = buildFoldedView(messages, alignment, branchState);
+    const modelKey = buildModelKey(ctx);
+    const renderedEstimateBeforeNudge = estimateMessagesTokens(view.messages);
+
+    const decision = economics.evaluateNudge({
+      alignment,
+      renderedMessages: view.messages,
+      unfoldedPrunedIds: view.unfoldedPrunedEntryIds,
+      branchState,
+      config,
+      model: ctx.model,
+      modelKey,
+    });
+
+    const outMessages = [...view.messages];
+    let hadTransientNudge = false;
+    let transientNudgeTokens = 0;
+
+    if (decision.shouldNudge) {
+      const nudgeMsg = buildTransientNudgeMessage(decision, config);
+      transientNudgeTokens = estimateMessageTokens(nudgeMsg);
+      outMessages.push(nudgeMsg);
+      economics.commitNudge(decision, config, transientNudgeTokens);
+      hadTransientNudge = true;
+    }
+
+    const nowMs = Date.now();
+    const { fingerprints, systemPromptHash } = cacheLedger.recordOutboundContext(
+      outMessages,
+      modelKey,
+      nowMs
+    );
+
+    economics.recordSentContext({
+      activeBlocksSig: branchState.activeBlocksSig,
+      unfoldedPrunedIds: view.unfoldedPrunedEntryIds,
+      renderedEstimate: renderedEstimateBeforeNudge,
+      hadTransientNudge,
+      transientNudgeTokens,
+      modelKey,
+      messageFingerprints: fingerprints,
+      systemPromptHash,
+      sentAtMs: nowMs,
+    });
+
+    refreshStatusBar(ctx, config);
+
+    // L2: explicitly return `{ messages }` while preserving mutated object references (ZYt)
+    return { messages: outMessages };
+  });
+
+  // ==========================================================================
+  // 5. Provider Error Rollback & Turn-End Reconciliation (C2-bis, V2-C2, M4)
+  // ==========================================================================
+  pi.on("after_provider_response", (event) => {
+    const status = event.status;
+    if (typeof status === "number" && status >= 400) {
+      economics.onProviderError();
+    }
+  });
+
+  pi.on("turn_end", (event, ctx) => {
+    const config = getConfig(ctx);
+    const branch = ctx.sessionManager.getBranch();
+    const { postResetBranch, activeNodes } = extractBranchNodes(branch);
+    const branchState = replayBranchState(postResetBranch, activeNodes, config);
+    const message = event.message as AgentMessage | undefined;
+    const modelKey = buildModelKey(ctx);
+
+    economics.onTurnEnd({
+      message,
+      currentBranchState: branchState,
+      currentLeafId: ctx.sessionManager.getLeafId(),
+      currentModelKey: modelKey,
+    });
+
+    const stopReason = message?.stopReason;
+    if (stopReason !== "error" && stopReason !== "aborted") {
+      cacheLedger.recordTurnUsage({
+        usage: message?.usage,
+        modelKey,
+      });
+    }
+
+    refreshStatusBar(ctx, config);
+  });
+
+  // ==========================================================================
+  // 6. omp Built-in Auto-Compaction Interception (C1: NEVER call ctx.abort()!)
+  // ==========================================================================
+  pi.on("auto_compaction_start", (event, ctx) => {
+    inAutoCompaction = true;
+    if (event.action === "shake" && !shakeWarned) {
+      shakeWarned = true;
+      try {
+        ctx.ui?.notify?.(
+          'molt notice: omp "shake" compaction was triggered by custom methodOrder. To preserve lossless decompress, set compaction.enabled: false or move "shake" behind "handoff".',
+          "warning"
+        );
+      } catch {
+        // ignore UI errors in headless mode
+      }
+    }
+  });
+
+  pi.on("auto_compaction_end", () => {
+    inAutoCompaction = false;
+  });
+
+  pi.on("session_before_compact", (_event, ctx) => {
+    if (!inAutoCompaction) {
+      // Allow manual /compact initiated by the user!
+      return;
+    }
+    const config = getConfig(ctx);
+    const branch = ctx.sessionManager.getBranch();
+    const { postResetBranch, activeNodes } = extractBranchNodes(branch);
+    const branchState = replayBranchState(postResetBranch, activeNodes, config);
+    if (branchState.enabled) {
+      return { cancel: true };
+    }
+    return;
+  });
+
+  pi.on("session_compact", (_event, ctx) => {
+    economics.resetForBranchTransition();
+    refreshStatusBar(ctx, getConfig(ctx));
+  });
+
+  // ==========================================================================
+  // 7. Full Session Lifecycle Hooks (start, switch, branch, tree, clear, shutdown)
+  // ==========================================================================
+  pi.on("session_start", (_event, ctx) => {
+    refreshStatusBar(ctx, getConfig(ctx));
+  });
+
+  pi.on("session_switch", (_event, ctx) => {
+    economics.resetForBranchTransition();
+    cacheLedger.reset();
+    shakeWarned = false;
+    refreshStatusBar(ctx, getConfig(ctx));
+  });
+
+  pi.on("session_branch", (_event, ctx) => {
+    economics.resetForBranchTransition();
+    refreshStatusBar(ctx, getConfig(ctx));
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    economics.resetForBranchTransition();
+    refreshStatusBar(ctx, getConfig(ctx));
+  });
+
+  pi.on("session_clear", (_event, ctx) => {
+    economics.resetForBranchTransition();
+    cacheLedger.reset();
+    refreshStatusBar(ctx, getConfig(ctx));
+  });
+
+  pi.on("session_shutdown", () => {
+    exportManager.cleanup();
+  });
+}
