@@ -579,6 +579,8 @@ export interface NudgeDecision {
   growthSinceRef: number;
   breakdown: ContentBreakdown;
   tokenCountSource: "usage" | "estimate";
+  deferredNudgeCount?: number;
+  nextCooldownPromptTokens?: number;
 }
 
 export interface PendingNudgeSnapshot {
@@ -588,6 +590,7 @@ export interface PendingNudgeSnapshot {
   prevLastPressureNudgeTurn: number;
   prevT1HarvestStall: boolean;
   prevLastT1FirePending: number | null;
+  prevIgnoredT1NudgeCount: number;
   prevNudgeCreditExpiresAtTurn: number;
   prevLastRecommendedRanges: RecommendedRange[];
 }

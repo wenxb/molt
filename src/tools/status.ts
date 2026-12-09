@@ -182,12 +182,21 @@ export function formatMoltStatusReport(params: {
         `Nudge Gate: ready (${gateDecision.reason}, mode=${gateDecision.mode ?? "normal"}, ${nStarSegment}, r_gate=${gatePricing.r.toFixed(2)})`
       );
     } else {
+      const cooldownPart =
+        gateDecision.reason === "normal_cooldown" &&
+        gateDecision.nextCooldownPromptTokens !== undefined
+          ? `, next at ~${formatTokens(gateDecision.nextCooldownPromptTokens)}${
+              (gateDecision.deferredNudgeCount ?? 0) > 0
+                ? `, deferred=${gateDecision.deferredNudgeCount}`
+                : ""
+            }`
+          : "";
       const nStarPart =
         activeNStar !== undefined
           ? `, n*_gate=${formatNStar(activeNStar)} (max ${maxForMode.toFixed(1)})`
           : ", n*_gate=n/a";
       lines.push(
-        `Nudge Gate: blocked (${gateDecision.reason}${nStarPart}, r_gate=${gatePricing.r.toFixed(2)})`
+        `Nudge Gate: blocked (${gateDecision.reason}${cooldownPart}${nStarPart}, r_gate=${gatePricing.r.toFixed(2)})`
       );
     }
   }

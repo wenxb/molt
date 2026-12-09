@@ -1,3 +1,4 @@
+import { computeEffectiveThresholds } from "./config.ts";
 import { cloneWithoutSymbols } from "./state.ts";
 import {
   estimateMessageTokens,
@@ -62,6 +63,15 @@ export function renderNudgeText(
     lines.push(
       "Note: Earlier raw history folding harvested little space; distilling older summary blocks below will free additional room."
     );
+  } else if (
+    decision.mode === "normal" &&
+    (decision.deferredNudgeCount ?? 0) >= 2 &&
+    decision.t1TotalTokens >=
+      2 * computeEffectiveThresholds(config, decision.contextWindow).effectiveT1Threshold
+  ) {
+    lines.push(
+      `Note: Substantial settled history (~${formatTokens(decision.t1TotalTokens)} tok) has accumulated across ${decision.deferredNudgeCount} deferred nudges; call compress standalone on the oldest settled range(s) now before starting the next step.`
+    );
   }
 
   lines.push("");
@@ -116,7 +126,7 @@ export function renderNudgeText(
 
   lines.push("");
   lines.push(
-    'If folding, call compress standalone using line-form sections ("mXXXX..mYYYY [topic]", "bN..bM [topic]", or "bN [topic]" followed by summary text). If you skip or defer compression, continue the user\'s task SILENTLY — never mention <molt-nudge>, compression decisions, or internal mXXXX refs in your user-facing reply.'
+    'If folding, call compress standalone using line-form sections ("mXXXX..mYYYY [topic]", "bN..bM [topic]", or "bN [topic]" followed by summary text). Otherwise continue the task without narrating compression.'
   );
   lines.push("</molt-nudge>");
 

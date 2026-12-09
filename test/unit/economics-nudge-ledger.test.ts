@@ -10,6 +10,7 @@ import {
 } from "../../src/economics.ts";
 import { renderNudgeText } from "../../src/nudge.ts";
 import { MOLT_CUSTOM_TYPE, replayBranchState } from "../../src/state.ts";
+import { estimateMessagesTokens } from "../../src/tokens.ts";
 import type {
   AgentMessage,
   FoldBlockRecord,
@@ -792,5 +793,157 @@ describe("economics, nudge, cache-ledger", () => {
       });
       expect(noCacheLedger.getHealthAlert()).toBeNull();
     }
+  });
+
+  test("normal_cooldown diagnostic, deferred-nudge tightening after 2 ignored nudges, and clean rollback/reset", () => {
+    const cfg = mergeConfigForModel({
+      nudgeGrowthTokens: 10_000,
+      growthFloorTokens: 4_000,
+      preserveRecentMessages: 1,
+      preserveRecentTokens: 100,
+      maxBreakevenTurnsNormal: 20.0,
+    });
+    const model = {
+      provider: "linuxdo",
+      id: "deepseek-v4.1-flash",
+      api: "openai-completions",
+      contextWindow: 200_000,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+
+    // Build branch with > 20K foldable tokens (>= 2 * effectiveT1Threshold = 20K)
+    const branch: SessionEntry[] = [
+      mkMsg("e1", null, { role: "user", content: "root", timestamp: 1000 }),
+      mkMsg("e2", "e1", {
+        role: "assistant",
+        content: [{ type: "text", text: "A".repeat(90_000) }],
+        timestamp: 1001,
+      }),
+      mkMsg("e3", "e2", {
+        role: "assistant",
+        content: [{ type: "text", text: "B".repeat(2_000) }],
+        timestamp: 1002,
+      }),
+      mkMsg("e4", "e3", { role: "user", content: "latest prompt", timestamp: 1003 }),
+    ];
+    const msgs = branch.map((e) => e.message!);
+    const alignment = alignMessagesWithBranch(msgs, branch);
+    const branchState = replayBranchState(alignment.postResetBranch, alignment.activeNodes, cfg);
+
+    const econ = new EconomicsEngine();
+    const actualRenderedEst = estimateMessagesTokens(msgs);
+    const setPrompt = (promptTokens: number) => {
+      econ.billingBaseline = {
+        promptTokens,
+        activeBlocksSig: branchState.activeBlocksSig,
+        leafId: "e4",
+        modelKey: "linuxdo/deepseek-v4.1-flash",
+        hadTransientNudge: false,
+        transientNudgeTokens: 0,
+        renderedEstimate: actualRenderedEst,
+        overhead: Math.max(0, promptTokens - actualRenderedEst),
+        unfoldedPrunedIds: new Set(),
+      };
+    };
+
+    // 1st nudge at 30K
+    setPrompt(30_000);
+    const d1 = econ.evaluateNudge({
+      alignment,
+      renderedMessages: msgs,
+      unfoldedPrunedIds: new Set(),
+      branchState,
+      config: cfg,
+      model,
+      modelKey: "linuxdo/deepseek-v4.1-flash",
+    });
+    expect(d1.shouldNudge).toBe(true);
+    expect(d1.deferredNudgeCount).toBeUndefined();
+    econ.commitNudge(d1, cfg, 300);
+    expect(econ.ignoredT1NudgeCount).toBe(1);
+
+    // 2K growth later (32K < 30K + 4K): MUST report `normal_cooldown` (NOT `below_threshold`!)
+    setPrompt(32_000);
+    const dCool1 = econ.evaluateNudge({
+      alignment,
+      renderedMessages: msgs,
+      unfoldedPrunedIds: new Set(),
+      branchState,
+      config: cfg,
+      model,
+      modelKey: "linuxdo/deepseek-v4.1-flash",
+      dryRun: true,
+    });
+    expect(dCool1.shouldNudge).toBe(false);
+    expect(dCool1.reason).toBe("normal_cooldown");
+    expect(dCool1.nextCooldownPromptTokens).toBe(34_000);
+    expect(dCool1.deferredNudgeCount).toBe(1);
+
+    // 2nd nudge at 34K (+4K full growthFloor)
+    setPrompt(34_000);
+    const d2 = econ.evaluateNudge({
+      alignment,
+      renderedMessages: msgs,
+      unfoldedPrunedIds: new Set(),
+      branchState,
+      config: cfg,
+      model,
+      modelKey: "linuxdo/deepseek-v4.1-flash",
+    });
+    expect(d2.shouldNudge).toBe(true);
+    expect(d2.deferredNudgeCount).toBe(1);
+    econ.commitNudge(d2, cfg, 300);
+    expect(econ.ignoredT1NudgeCount).toBe(2);
+
+    // Now ignoredT1NudgeCount === 2 AND t1TotalTokens >= 20K (2 * effectiveT1Threshold):
+    // cooldown halves from 4K -> 2K! So at 35K it reports next at 36K, and at 36K it fires with firmer Note (zero %)!
+    setPrompt(35_000);
+    const dCool2 = econ.evaluateNudge({
+      alignment,
+      renderedMessages: msgs,
+      unfoldedPrunedIds: new Set(),
+      branchState,
+      config: cfg,
+      model,
+      modelKey: "linuxdo/deepseek-v4.1-flash",
+      dryRun: true,
+    });
+    expect(dCool2.shouldNudge).toBe(false);
+    expect(dCool2.reason).toBe("normal_cooldown");
+    expect(dCool2.nextCooldownPromptTokens).toBe(36_000);
+    expect(dCool2.deferredNudgeCount).toBe(2);
+
+    setPrompt(36_000);
+    const d3 = econ.evaluateNudge({
+      alignment,
+      renderedMessages: msgs,
+      unfoldedPrunedIds: new Set(),
+      branchState,
+      config: cfg,
+      model,
+      modelKey: "linuxdo/deepseek-v4.1-flash",
+    });
+    expect(d3.shouldNudge).toBe(true);
+    expect(d3.deferredNudgeCount).toBe(2);
+    const firmerText = renderNudgeText(d3, cfg);
+    expect(firmerText).toContain("Substantial settled history");
+    expect(firmerText).toContain("2 deferred nudges");
+    // No window utilization % in the firmer note line!
+    expect(firmerText.split("\n").find((l) => l.includes("Substantial settled history"))).not.toContain("%");
+
+    // Provider error rolls back ignoredT1NudgeCount cleanly
+    econ.commitNudge(d3, cfg, 300);
+    expect(econ.ignoredT1NudgeCount).toBe(3);
+    econ.onProviderError();
+    expect(econ.ignoredT1NudgeCount).toBe(2);
+
+    // Successful fold resets ignoredT1NudgeCount to 0
+    econ.onFoldCommitted({
+      hasNewT1: true,
+      hasNewHighTier: false,
+      t1FoldedTokens: 20_000,
+      netSavedTokens: 19_000,
+    });
+    expect(econ.ignoredT1NudgeCount).toBe(0);
   });
 });

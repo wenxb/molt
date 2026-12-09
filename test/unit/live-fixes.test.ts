@@ -889,9 +889,9 @@ describe("Live-test defect fixes F1–F9 regression suite", () => {
   });
 
   test("F9: /molt status Nudge Gate (zero % & zero side effects), silent-skip prompt rule, and single-channel emitCommandOutput with fallback", async () => {
-    // 1. Silent-skip discipline present in STATIC_MOLT_DOCTRINE and renderNudgeText (with zero window %)
-    expect(STATIC_MOLT_DOCTRINE).toContain("SILENTLY");
-    expect(STATIC_MOLT_DOCTRINE).toContain("never mention <molt-nudge>");
+    // 1. Quiet-skip guidance present without over-broad gag rule ("never mention <molt-nudge>")
+    expect(STATIC_MOLT_DOCTRINE).toContain("without narrating it");
+    expect(STATIC_MOLT_DOCTRINE).not.toContain("never mention <molt-nudge>");
 
     const dummyDecision: NudgeDecision = {
       shouldNudge: true,
@@ -920,8 +920,8 @@ describe("Live-test defect fixes F1–F9 regression suite", () => {
       tokenCountSource: "usage",
     };
     const nudgeText = renderNudgeText(dummyDecision, DEFAULT_CONFIG);
-    expect(nudgeText).toContain("SILENTLY");
-    expect(nudgeText).toContain("never mention <molt-nudge>");
+    expect(nudgeText).toContain("without narrating compression");
+    expect(nudgeText).not.toContain("never mention <molt-nudge>");
     expect(nudgeText).not.toContain("%");
 
     // 2. Human /molt status includes Nudge Gate diagnostic without mutating economics state

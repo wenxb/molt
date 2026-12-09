@@ -497,6 +497,7 @@ export class EconomicsEngine {
 
   public lastT1FirePending: number | null = null;
   public t1HarvestStall = false;
+  public ignoredT1NudgeCount = 0;
 
   public nudgeCreditExpiresAtTurn = -1;
   public lastRecommendedRanges: RecommendedRange[] = [];
@@ -528,6 +529,7 @@ export class EconomicsEngine {
     this.absorbCount = 0;
     this.lastT1FirePending = null;
     this.t1HarvestStall = false;
+    this.ignoredT1NudgeCount = 0;
     this.nudgeCreditExpiresAtTurn = -1;
     this.lastRecommendedRanges = [];
     this.lastKnownPromptTokens = 0;
@@ -549,6 +551,7 @@ export class EconomicsEngine {
     this.lastShownTurnByTier = { 1: -1, 2: -1, 3: -1 };
     this.lastPressureNudgeTokens = -Infinity;
     this.lastPressureNudgeTurn = -1;
+    this.ignoredT1NudgeCount = 0;
   }
 
   /**
@@ -720,7 +723,8 @@ export class EconomicsEngine {
       reason: string,
       t1Candidates: CandidateRange[] = [],
       t1TotalTokens = 0,
-      t1Breakeven?: number
+      t1Breakeven?: number,
+      extra?: { deferredNudgeCount?: number; nextCooldownPromptTokens?: number }
     ): NudgeDecision => ({
       shouldNudge: false,
       reason,
@@ -735,6 +739,12 @@ export class EconomicsEngine {
       growthSinceRef,
       breakdown,
       tokenCountSource,
+      ...(extra?.deferredNudgeCount !== undefined
+        ? { deferredNudgeCount: extra.deferredNudgeCount }
+        : {}),
+      ...(extra?.nextCooldownPromptTokens !== undefined
+        ? { nextCooldownPromptTokens: extra.nextCooldownPromptTokens }
+        : {}),
     });
 
     if (!branchState.enabled) {
@@ -867,9 +877,20 @@ export class EconomicsEngine {
       })
     );
 
-    const normalTierCooldownOk = (tier: BlockTier): boolean =>
-      this.lastShownTurnByTier[tier] < 0 ||
-      effectivePromptTokens - this.lastShownByTier[tier] >= thresholds.growthFloor;
+    const hasLargeDeferredBacklog =
+      this.ignoredT1NudgeCount >= 2 &&
+      (t1TotalTokens >= 2 * thresholds.effectiveT1Threshold ||
+        usagePct >= config.minContextLimitPct);
+    const normalT1CooldownGrowth = hasLargeDeferredBacklog
+      ? Math.max(1, Math.round(thresholds.growthFloor * 0.5))
+      : thresholds.growthFloor;
+
+    const normalTierCooldownOk = (tier: BlockTier): boolean => {
+      if (this.lastShownTurnByTier[tier] < 0) return true;
+      const requiredGrowth =
+        tier === 1 ? normalT1CooldownGrowth : thresholds.growthFloor;
+      return effectivePromptTokens - this.lastShownByTier[tier] >= requiredGrowth;
+    };
 
     const escalationTierCooldownOk = (tier: BlockTier): boolean =>
       this.lastShownTurnByTier[tier] < 0 ||
@@ -916,6 +937,9 @@ export class EconomicsEngine {
       growthSinceRef,
       breakdown,
       tokenCountSource,
+      ...(opts.primaryTier === 1 && this.ignoredT1NudgeCount > 0
+        ? { deferredNudgeCount: this.ignoredT1NudgeCount }
+        : {}),
     });
 
     // ------------------------------------------------------------------------
@@ -1217,6 +1241,27 @@ export class EconomicsEngine {
       );
     }
 
+    if (
+      canFireNormalT1 &&
+      t1TotalTokens >= thresholds.effectiveT1Threshold &&
+      t1Breakeven !== undefined &&
+      t1Breakeven <= config.maxBreakevenTurnsNormal &&
+      !normalTierCooldownOk(1)
+    ) {
+      return makeNoNudge(
+        "normal_cooldown",
+        t1Candidates,
+        t1TotalTokens,
+        t1Breakeven,
+        {
+          deferredNudgeCount: this.ignoredT1NudgeCount,
+          nextCooldownPromptTokens: Math.round(
+            this.lastShownByTier[1] + normalT1CooldownGrowth
+          ),
+        }
+      );
+    }
+
     return makeNoNudge(
       "below_threshold",
       t1Candidates,
@@ -1241,6 +1286,7 @@ export class EconomicsEngine {
       prevLastPressureNudgeTurn: this.lastPressureNudgeTurn,
       prevT1HarvestStall: this.t1HarvestStall,
       prevLastT1FirePending: this.lastT1FirePending,
+      prevIgnoredT1NudgeCount: this.ignoredT1NudgeCount,
       prevNudgeCreditExpiresAtTurn: this.nudgeCreditExpiresAtTurn,
       prevLastRecommendedRanges: [...this.lastRecommendedRanges],
     };
@@ -1274,6 +1320,7 @@ export class EconomicsEngine {
 
     if (decision.primaryTier === 1) {
       this.lastT1FirePending = decision.t1TotalTokens;
+      this.ignoredT1NudgeCount += 1;
     }
 
     this.nudgeCreditExpiresAtTurn =
@@ -1323,6 +1370,7 @@ export class EconomicsEngine {
     this.absorbedDebt = 0;
     this.absorbCount = 0;
     this.estimateHoldRounds = 0;
+    this.ignoredT1NudgeCount = 0;
 
     if (foldedTiers && foldedTiers.length > 0) {
       for (const t of foldedTiers) {
@@ -1368,6 +1416,7 @@ export class EconomicsEngine {
       this.lastPressureNudgeTurn = snap.prevLastPressureNudgeTurn;
       this.t1HarvestStall = snap.prevT1HarvestStall;
       this.lastT1FirePending = snap.prevLastT1FirePending;
+      this.ignoredT1NudgeCount = snap.prevIgnoredT1NudgeCount;
       this.nudgeCreditExpiresAtTurn = snap.prevNudgeCreditExpiresAtTurn;
       this.lastRecommendedRanges = [...snap.prevLastRecommendedRanges];
       this.pendingNudgeSnapshot = null;
@@ -1400,6 +1449,7 @@ export class EconomicsEngine {
         this.lastPressureNudgeTurn = snap.prevLastPressureNudgeTurn;
         this.t1HarvestStall = snap.prevT1HarvestStall;
         this.lastT1FirePending = snap.prevLastT1FirePending;
+        this.ignoredT1NudgeCount = snap.prevIgnoredT1NudgeCount;
         this.nudgeCreditExpiresAtTurn = snap.prevNudgeCreditExpiresAtTurn;
         this.lastRecommendedRanges = [...snap.prevLastRecommendedRanges];
         this.pendingNudgeSnapshot = null;

@@ -3245,7 +3245,7 @@ describe("molt real omp v19.4.8 E2E & Prompt Cache verification suite", () => {
           const lastWire = wireMsgs[wireMsgs.length - 1]!;
           expect(lastWire.role).toBe("tool");
           expect(lastWire.text).toContain("<molt-nudge>");
-          expect(lastWire.text).toContain("SILENTLY");
+          expect(lastWire.text).toContain("without narrating compression");
           // Only 1 user message in the entire request (the original prompt)!
           expect(wireMsgs.filter((m) => m.role === "user").length).toBe(1);
 
