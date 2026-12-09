@@ -471,4 +471,192 @@ describe("state, protection matrix, stamping, fold-view", () => {
     expect(view.messages[2]!.content).toBe("[m0006] continue");
     expect(assertValidToolPairing(view.messages).valid).toBe(true);
   });
+
+  test("fold-view.ts keeps healthy fold blocks when input already has host-originated orphan toolResult/toolCall, and isolates offending blocks surgically (Tier-1.5)", () => {
+    const ZYt = Symbol("agent.message.contextHistoryIndex");
+
+    const block1: FoldBlockRecord = {
+      blockId: "b1",
+      tier: 1,
+      startEntryId: "e2",
+      endEntryId: "e3",
+      startRef: "m0002",
+      endRef: "m0003",
+      directEntryIds: ["e2", "e3"],
+      directBlockIds: [],
+      effectiveEntryIds: ["e2", "e3"],
+      summary: "Summary b1",
+      topic: "b1-topic",
+      compressedTokens: 5000,
+      sourceTokens: 5000,
+      summaryTokens: 100,
+      mediaRefs: [],
+      occurredStart: 1001,
+      occurredEnd: 1002,
+      createdAt: 1004,
+      compressCallId: "call_c1",
+    };
+
+    // Case 1: Pre-existing orphan toolResult (e.g. omp Wp() dropped a `retryRecovery`
+    // error assistant `e7` while leaving its synthetic toolResult `e8`) MUST NOT
+    // trigger fallback or unfold `b1`!
+    const branchWithOrphan: SessionEntry[] = [
+      mkMsg("e1", null, { role: "user", content: "goal", timestamp: 1000 }),
+      mkMsg("e2", "e1", { role: "assistant", content: [{ type: "text", text: "huge step 1" }], timestamp: 1001 }),
+      mkMsg("e3", "e2", { role: "user", content: "huge step 2", timestamp: 1002 }),
+      mkMsg("e4", "e3", {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call_c1", name: "compress", arguments: {} }],
+        timestamp: 1003,
+      }),
+      mkMolt("f1", "e4", { v: 1, op: "fold", blocks: [block1], compressCallId: "call_c1" }),
+      mkMsg("e5", "f1", { role: "toolResult", toolCallId: "call_c1", toolName: "compress", content: [{ type: "text", text: "[Folded b1]" }], timestamp: 1004 }),
+      mkMsg("e6", "e5", { role: "assistant", content: [{ type: "text", text: "continuing" }], timestamp: 1005 }),
+      mkMsg("e7", "e6", {
+        role: "assistant",
+        stopReason: "error",
+        retryRecovery: { kind: "auto-retry", status: "recovered" } as unknown as boolean,
+        content: [{ type: "toolCall", id: "call_orphan_rr", name: "bash", arguments: {} }],
+        timestamp: 1006,
+      }),
+      mkMsg("e8", "e7", {
+        role: "toolResult",
+        toolCallId: "call_orphan_rr",
+        toolName: "bash",
+        isError: true,
+        content: [{ type: "text", text: "Tool call was not executed because stream ended with error" }],
+        timestamp: 1007,
+      }),
+      mkMsg("e9", "e8", { role: "user", content: "keep going", timestamp: 1008 }),
+    ];
+
+    // Simulate omp Wp(): dropped e7 (retryRecovery), kept e8 (orphan toolResult)!
+    const wpMessages: AgentMessage[] = [
+      { role: "user", content: "goal", timestamp: 1000 },
+      { role: "assistant", content: [{ type: "text", text: "huge step 1" }], timestamp: 1001 },
+      { role: "user", content: "huge step 2", timestamp: 1002 },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call_c1", name: "compress", arguments: {} }],
+        timestamp: 1003,
+      },
+      { role: "toolResult", toolCallId: "call_c1", toolName: "compress", content: [{ type: "text", text: "[Folded b1]" }], timestamp: 1004 },
+      { role: "assistant", content: [{ type: "text", text: "continuing" }], timestamp: 1005 },
+      {
+        role: "toolResult",
+        toolCallId: "call_orphan_rr",
+        toolName: "bash",
+        isError: true,
+        content: [{ type: "text", text: "Tool call was not executed because stream ended with error" }],
+        timestamp: 1007,
+      },
+      { role: "user", content: "keep going", timestamp: 1008 },
+    ];
+    (wpMessages[1] as unknown as Record<symbol, unknown>)[ZYt] = 1;
+
+    const aligned1 = alignMessagesWithBranch(wpMessages, branchWithOrphan);
+    const state1 = replayBranchState(aligned1.postResetBranch, aligned1.activeNodes, DEFAULT_CONFIG);
+    const view1 = buildFoldedView(wpMessages, aligned1, state1);
+
+    expect(view1.pairingFallbackTriggered).toBe(false);
+    expect(view1.foldedBlockIds).toEqual(["b1"]);
+    expect(view1.elidedCarrierCallIds).toEqual(["call_c1"]);
+    expect(view1.messages.length).toBe(5); // e1, b1, e6, e8(orphan), e9
+    expect((view1.messages[1] as unknown as Record<symbol, unknown>)[ZYt]).toBe(1);
+
+    // Case 2: Pre-existing orphan toolResult with MISSING toolCallId (index shifts after folding)
+    // and pre-existing unanswered toolCall also MUST NOT trigger fallback!
+    const wpWithMissingId: AgentMessage[] = [
+      { role: "user", content: "goal", timestamp: 1000 },
+      { role: "assistant", content: [{ type: "text", text: "huge step 1" }], timestamp: 1001 },
+      { role: "user", content: "huge step 2", timestamp: 1002 },
+      { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "missing id" }], timestamp: 1007 },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call_unanswered_tail", name: "read", arguments: {} }],
+        timestamp: 1008,
+      },
+    ];
+    const aligned2 = alignMessagesWithBranch(wpWithMissingId, branchWithOrphan);
+    const view2 = buildFoldedView(wpWithMissingId, aligned2, state1);
+    expect(view2.pairingFallbackTriggered).toBe(false);
+    expect(view2.foldedBlockIds).toEqual(["b1"]);
+
+    // Case 3: Tier-1.5 surgical per-block isolation — b1 is healthy while corrupted b2
+    // splits a valid (toolCall, toolResult) pair (e6 assistant toolCall inside b2, e7 toolResult outside).
+    // Only b2 must be unfolded; b1 MUST stay folded and b2's anchor ZYt must be restored!
+    const badBlock2: FoldBlockRecord = {
+      blockId: "b2",
+      tier: 1,
+      startEntryId: "e6",
+      endEntryId: "e6",
+      startRef: "m0004",
+      endRef: "m0004",
+      directEntryIds: ["e6"],
+      directBlockIds: [],
+      effectiveEntryIds: ["e6"],
+      summary: "Bad split b2",
+      topic: "bad-b2",
+      compressedTokens: 1000,
+      sourceTokens: 1000,
+      summaryTokens: 100,
+      mediaRefs: [],
+      occurredStart: 1005,
+      occurredEnd: 1005,
+      createdAt: 1009,
+      compressCallId: "call_c2",
+    };
+    const branchTwoBlocks: SessionEntry[] = [
+      mkMsg("e1", null, { role: "user", content: "goal", timestamp: 1000 }),
+      mkMsg("e2", "e1", { role: "assistant", content: [{ type: "text", text: "step 1" }], timestamp: 1001 }),
+      mkMsg("e3", "e2", { role: "user", content: "step 2", timestamp: 1002 }),
+      mkMolt("f1", "e3", { v: 1, op: "fold", blocks: [block1], compressCallId: "call_c1" }),
+      mkMsg("e6", "f1", {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call_valid_split", name: "read", arguments: {} }],
+        timestamp: 1005,
+      }),
+      mkMsg("e7", "e6", {
+        role: "toolResult",
+        toolCallId: "call_valid_split",
+        toolName: "read",
+        content: [{ type: "text", text: "file body" }],
+        timestamp: 1006,
+      }),
+      mkMolt("f2", "e7", { v: 1, op: "fold", blocks: [badBlock2], compressCallId: "call_c2" }),
+      mkMsg("e8", "f2", { role: "user", content: "done", timestamp: 1010 }),
+    ];
+    const msgsTwoBlocks: AgentMessage[] = [
+      { role: "user", content: "goal", timestamp: 1000 },
+      { role: "assistant", content: [{ type: "text", text: "step 1" }], timestamp: 1001 },
+      { role: "user", content: "step 2", timestamp: 1002 },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call_valid_split", name: "read", arguments: {} }],
+        timestamp: 1005,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call_valid_split",
+        toolName: "read",
+        content: [{ type: "text", text: "file body" }],
+        timestamp: 1006,
+      },
+      { role: "user", content: "done", timestamp: 1010 },
+    ];
+    (msgsTwoBlocks[1] as unknown as Record<symbol, unknown>)[ZYt] = 1;
+    (msgsTwoBlocks[3] as unknown as Record<symbol, unknown>)[ZYt] = 3;
+
+    const aligned3 = alignMessagesWithBranch(msgsTwoBlocks, branchTwoBlocks);
+    const state3 = replayBranchState(aligned3.postResetBranch, aligned3.activeNodes, DEFAULT_CONFIG);
+    const view3 = buildFoldedView(msgsTwoBlocks, aligned3, state3);
+
+    expect(view3.pairingFallbackTriggered).toBe(true);
+    expect(view3.foldedBlockIds).toEqual(["b1"]); // b1 survived, ONLY b2 unfolded!
+    expect(view3.messages.length).toBe(5); // e1, FoldBlock(b1), e6(restored), e7, e8
+    expect((view3.messages[1] as unknown as Record<symbol, unknown>)[ZYt]).toBe(1);
+    expect((view3.messages[2] as unknown as Record<symbol, unknown>)[ZYt]).toBe(3);
+    expect(view3.messages[2]!.role).toBe("assistant");
+    expect(assertValidToolPairing(view3.messages).valid).toBe(true);
+  });
 });

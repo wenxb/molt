@@ -55,17 +55,24 @@ export function mutateIntoFoldBlockInPlace(
   return anchor;
 }
 
+export interface ToolPairingIssues {
+  orphanToolResultIds: Set<string>;
+  orphanMissingIdMessages: Set<AgentMessage>;
+  unansweredToolCallIds: Set<string>;
+  firstReason?: string;
+}
+
 /**
- * O(N) safety verification for toolCall / toolResult pairing invariant (I3).
- * Guarantees every toolResult in `messages` pairs with a preceding assistant toolCall,
- * and every assistant toolCall has its matching toolResult ahead.
+ * O(N) scan collecting all toolCall / toolResult pairing anomalies in `messages`.
  */
-export function assertValidToolPairing(messages: readonly AgentMessage[]): {
-  valid: boolean;
-  reason?: string;
-} {
+export function collectToolPairingIssues(
+  messages: readonly AgentMessage[]
+): ToolPairingIssues {
   const pendingCallIds = new Map<string, number>();
   const seenCallIds = new Set<string>();
+  const orphanToolResultIds = new Set<string>();
+  const orphanMissingIdMessages = new Set<AgentMessage>();
+  let firstReason: string | undefined;
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]!;
@@ -83,24 +90,83 @@ export function assertValidToolPairing(messages: readonly AgentMessage[]): {
       }
     } else if (msg.role === "toolResult") {
       const id = msg.toolCallId;
-      if (typeof id !== "string" || !seenCallIds.has(id)) {
-        return {
-          valid: false,
-          reason: `Orphan toolResult at index ${i} (toolCallId=${String(id)})`,
-        };
+      if (typeof id !== "string" || id.length === 0 || !seenCallIds.has(id)) {
+        if (typeof id === "string" && id.length > 0) {
+          orphanToolResultIds.add(id);
+        } else {
+          orphanMissingIdMessages.add(msg);
+        }
+        if (!firstReason) {
+          firstReason = `Orphan toolResult at index ${i} (toolCallId=${String(id)})`;
+        }
+      } else {
+        pendingCallIds.delete(id);
       }
-      pendingCallIds.delete(id);
     }
   }
 
-  if (pendingCallIds.size > 0) {
-    const firstOrphan = pendingCallIds.entries().next().value;
-    return {
-      valid: false,
-      reason: `Unanswered toolCall ${firstOrphan?.[0]} at index ${firstOrphan?.[1]}`,
-    };
+  const unansweredToolCallIds = new Set<string>();
+  for (const [id, idx] of pendingCallIds) {
+    unansweredToolCallIds.add(id);
+    if (!firstReason) {
+      firstReason = `Unanswered toolCall ${id} at index ${idx}`;
+    }
   }
 
+  return {
+    orphanToolResultIds,
+    orphanMissingIdMessages,
+    unansweredToolCallIds,
+    firstReason,
+  };
+}
+
+/**
+ * Verify that `messages` contains no NEW toolCall/toolResult pairing issues
+ * beyond pre-existing anomalies already present in `baseline` (e.g. an orphan
+ * synthetic `toolResult` left behind when omp's `Wp()` skips a `retryRecovery`
+ * error assistant).
+ */
+export function hasNoNewPairingIssues(
+  messages: readonly AgentMessage[],
+  baseline: ToolPairingIssues
+): boolean {
+  const issues = collectToolPairingIssues(messages);
+  for (const id of issues.orphanToolResultIds) {
+    if (!baseline.orphanToolResultIds.has(id)) {
+      return false;
+    }
+  }
+  for (const msg of issues.orphanMissingIdMessages) {
+    if (!baseline.orphanMissingIdMessages.has(msg)) {
+      return false;
+    }
+  }
+  for (const id of issues.unansweredToolCallIds) {
+    if (!baseline.unansweredToolCallIds.has(id)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * O(N) safety verification for toolCall / toolResult pairing invariant (I3).
+ * Guarantees every toolResult in `messages` pairs with a preceding assistant toolCall,
+ * and every assistant toolCall has its matching toolResult ahead.
+ */
+export function assertValidToolPairing(messages: readonly AgentMessage[]): {
+  valid: boolean;
+  reason?: string;
+} {
+  const issues = collectToolPairingIssues(messages);
+  if (
+    issues.orphanToolResultIds.size > 0 ||
+    issues.orphanMissingIdMessages.size > 0 ||
+    issues.unansweredToolCallIds.size > 0
+  ) {
+    return { valid: false, reason: issues.firstReason };
+  }
   return { valid: true };
 }
 
@@ -161,6 +227,11 @@ export function buildFoldedView(
   branchState: ReplayedBranchState
 ): FoldViewResult {
   const msgCount = eventMessages.length;
+  // Snapshot any pre-existing pairing anomalies in `eventMessages` BEFORE in-place
+  // folding so host-originated orphans (e.g. omp Wp() skipping a `retryRecovery`
+  // error assistant while leaving its synthetic toolResult) never cause molt to
+  // panic-unfold healthy fold blocks.
+  const baselineIssues = collectToolPairingIssues(eventMessages);
   const removed = new Uint8Array(msgCount); // 1 = splice out
   const foldedAnchorIndices = new Set<number>();
   const foldedBlockIds: string[] = [];
@@ -437,9 +508,8 @@ export function buildFoldedView(
     }
   }
 
-  // Step 5: O(N) Tool-Pairing I3 safety assertion
-  const check = assertValidToolPairing(result);
-  if (!check.valid) {
+  // Step 5: O(N) Tool-Pairing I3 safety assertion (relative to pre-fold baseline)
+  if (!hasNoNewPairingIssues(result, baselineIssues)) {
     // Tier-1 fallback: if carrier elision caused an unexpected pairing issue, rebuild keeping fold blocks without carrier elision
     if (elidedCarrierCallIds.length > 0) {
       const noElisionResult: AgentMessage[] = [];
@@ -455,7 +525,7 @@ export function buildFoldedView(
           noElisionResult.push(eventMessages[i]!);
         }
       }
-      if (assertValidToolPairing(noElisionResult).valid) {
+      if (hasNoNewPairingIssues(noElisionResult, baselineIssues)) {
         return {
           messages: noElisionResult,
           foldedBlockIds,
@@ -468,7 +538,135 @@ export function buildFoldedView(
       }
     }
 
-    // Tier-2 fallback: restore pre-fold anchor messages in-place (preserving ZYt) and return
+    // Tier-1.5 fallback: surgical per-block isolation. Identify ONLY the fold placement(s)
+    // that split a valid (toolCall, toolResult) pair across their boundary, unfold only
+    // those offending block(s), and keep all other healthy fold blocks intact.
+    if (validPlacements.length > 1) {
+      const callAssistantIdx = new Map<string, number>();
+      const callResultIndices = new Map<string, number[]>();
+      for (let i = 0; i < msgCount; i++) {
+        const origMsg = preFoldAnchors.get(i) ?? eventMessages[i]!;
+        if (origMsg.excludeFromContext === true) continue;
+        if (origMsg.role === "assistant" && Array.isArray(origMsg.content)) {
+          for (const b of origMsg.content) {
+            if (b && typeof b === "object" && b.type === "toolCall") {
+              const id = (b as ToolCallContentBlock).id;
+              if (typeof id === "string" && id.length > 0) {
+                callAssistantIdx.set(id, i);
+              }
+            }
+          }
+        } else if (
+          origMsg.role === "toolResult" &&
+          typeof origMsg.toolCallId === "string" &&
+          origMsg.toolCallId.length > 0
+        ) {
+          const list = callResultIndices.get(origMsg.toolCallId) ?? [];
+          list.push(i);
+          callResultIndices.set(origMsg.toolCallId, list);
+        }
+      }
+
+      const offendingBlockIds = new Set<string>();
+      for (const p of validPlacements) {
+        for (let i = p.startIdx; i <= p.endIdx; i++) {
+          const origMsg = preFoldAnchors.get(i) ?? eventMessages[i]!;
+          if (origMsg.excludeFromContext === true) continue;
+          if (origMsg.role === "assistant" && Array.isArray(origMsg.content)) {
+            for (const b of origMsg.content) {
+              if (b && typeof b === "object" && b.type === "toolCall") {
+                const id = (b as ToolCallContentBlock).id;
+                if (typeof id !== "string" || id.length === 0) continue;
+                const resList = callResultIndices.get(id);
+                if (
+                  resList &&
+                  resList.some((rIdx) => rIdx < p.startIdx || rIdx > p.endIdx)
+                ) {
+                  offendingBlockIds.add(p.block.blockId);
+                }
+              }
+            }
+          } else if (
+            origMsg.role === "toolResult" &&
+            typeof origMsg.toolCallId === "string" &&
+            origMsg.toolCallId.length > 0
+          ) {
+            const aIdx = callAssistantIdx.get(origMsg.toolCallId);
+            if (aIdx !== undefined && (aIdx < p.startIdx || aIdx > p.endIdx)) {
+              offendingBlockIds.add(p.block.blockId);
+            }
+          }
+        }
+      }
+
+      if (
+        offendingBlockIds.size > 0 &&
+        offendingBlockIds.size < validPlacements.length
+      ) {
+        const survivingPlacements = validPlacements.filter(
+          (p) => !offendingBlockIds.has(p.block.blockId)
+        );
+        const offendingPlacements = validPlacements.filter((p) =>
+          offendingBlockIds.has(p.block.blockId)
+        );
+
+        // Restore ONLY offending block anchors in-place (preserving ZYt)
+        for (const p of offendingPlacements) {
+          const snap = preFoldAnchors.get(p.startIdx);
+          if (snap) {
+            restoreMessageInPlace(eventMessages[p.startIdx]!, snap);
+          }
+        }
+
+        const isolatedRemoved = new Uint8Array(msgCount);
+        const survivingAnchorSet = new Set<number>();
+        for (const p of survivingPlacements) {
+          survivingAnchorSet.add(p.startIdx);
+          for (let k = p.startIdx + 1; k <= p.endIdx; k++) {
+            isolatedRemoved[k] = 1;
+          }
+        }
+
+        const isolatedResult: AgentMessage[] = [];
+        for (let i = 0; i < msgCount; i++) {
+          if (isolatedRemoved[i] === 0) {
+            isolatedResult.push(eventMessages[i]!);
+          }
+        }
+
+        if (hasNoNewPairingIssues(isolatedResult, baselineIssues)) {
+          const isolatedPrunedEntryIds = new Set<string>();
+          for (const slot of alignment.slots) {
+            if (isolatedRemoved[slot.msgIndex] === 1) continue;
+            if (survivingAnchorSet.has(slot.msgIndex)) continue;
+            if (slot.kind === "matched" || slot.kind === "unpersisted") {
+              if (slot.ref) {
+                stampMessageInPlace(eventMessages[slot.msgIndex]!, slot.ref);
+              }
+              if (
+                slot.kind === "matched" &&
+                slot.entryId &&
+                eventMessages[slot.msgIndex]?.prunedAt !== undefined
+              ) {
+                isolatedPrunedEntryIds.add(slot.entryId);
+              }
+            }
+          }
+
+          return {
+            messages: isolatedResult,
+            foldedBlockIds: survivingPlacements.map((p) => p.block.blockId),
+            elidedCarrierCallIds: [],
+            retainedCarrierCallIds: [],
+            retainedTailCarrierTokens: 0,
+            unfoldedPrunedEntryIds: isolatedPrunedEntryIds,
+            pairingFallbackTriggered: true,
+          };
+        }
+      }
+    }
+
+    // Tier-2 fallback: restore all pre-fold anchor messages in-place (preserving ZYt) and return
     // the full unfolded, stamped view so molt never introduces an orphan toolCall / toolResult.
     for (const [anchorIdx, snap] of preFoldAnchors) {
       restoreMessageInPlace(eventMessages[anchorIdx]!, snap);

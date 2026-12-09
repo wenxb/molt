@@ -3658,4 +3658,217 @@ describe("molt real omp v19.4.8 E2E & Prompt Cache verification suite", () => {
     },
     60_000
   );
+
+  // =========================================================================
+  // T21: Pre-existing host orphan toolResult from omp `retryRecovery` on --resume
+  //      MUST NOT trigger Tier-2 panic-unfold of active fold blocks!
+  // =========================================================================
+  test(
+    "T21: --resume with omp retryRecovery error-assistant + orphan synthetic toolResult keeps all fold blocks intact",
+    async () => {
+      mockServer.reset();
+      let session = await OmpRpcSession.start({
+        mockServer,
+        model: "mock-openai/mock-gpt-vision",
+        enableRpcUi: true,
+        moltEnvConfig: {
+          nudgeGrowthTokens: 50_000,
+          requireNudge: false,
+          preserveRecentMessages: 1,
+          preserveRecentTokens: 5,
+        },
+        workFiles: {
+          "large.txt": makePayload("SECRET_FOLDED_RAW_TOKEN_T21", 1200),
+        },
+      });
+
+      try {
+        // 1. Read large.txt and fold m0002..m0004 into b1
+        mockServer.enqueue(
+          {
+            toolCalls: [{ name: "read", arguments: { path: "large.txt" } }],
+            usage: { promptTokens: 3000, cachedTokens: 0, outputTokens: 20 },
+          },
+          {
+            text: "Read large.txt done.",
+            usage: { promptTokens: 4500, cachedTokens: 2500, outputTokens: 20 },
+          }
+        );
+        await session.prompt("Read large.txt first");
+
+        mockServer.enqueue(
+          {
+            toolCalls: [
+              {
+                name: "compress",
+                arguments: {
+                  content: `m0002..m0004 fold-large\n${makeSummaryOfTokens("T21_FOLDED_SUMMARY", 60)}`,
+                },
+              },
+            ],
+            usage: { promptTokens: 4800, cachedTokens: 4200, outputTokens: 60 },
+          },
+          {
+            text: "Folded b1 cleanly.",
+            usage: { promptTokens: 2200, cachedTokens: 1000, outputTokens: 20 },
+          }
+        );
+        const foldRes = await session.prompt("Compress m0002..m0004 into b1");
+        expect(foldRes.toolResults.find((t) => t.toolName === "compress")?.isError).toBe(false);
+
+        const preResumeState = await session.getState();
+        const sessionFile =
+          typeof preResumeState.sessionFile === "string"
+            ? preResumeState.sessionFile
+            : session.getSessionJsonlPaths()[0]!;
+        const leafBefore = (await session.getEntries()).leafId!;
+        expect(sessionFile).toBeTruthy();
+        expect(leafBefore).toBeTruthy();
+
+        await session.close();
+
+        // 2. Append the exact omp 19.4.9 JSONL pattern that produced the 3.29M-token explosion:
+        //    an `assistant(stopReason: "error", retryRecovery: {...})` with a `toolCall`
+        //    followed by its synthetic `toolResult(source: "assistant_stop_error")`.
+        //    On --resume, omp's Wp() skips the `retryRecovery` assistant and passes the
+        //    orphan `toolResult` directly to molt's `context` hook!
+        const errAssistantId = "t21err01";
+        const orphanResultId = "t21tr001";
+        const recoveredReplyId = "t21ok001";
+        const orphanCallId = "call_t21_retry_recovery_orphan";
+        const nowIso = new Date().toISOString();
+        const nowMs = Date.now();
+        const extraEntries = [
+          {
+            type: "message",
+            id: errAssistantId,
+            parentId: leafBefore,
+            timestamp: nowIso,
+            message: {
+              role: "assistant",
+              content: [
+                {
+                  type: "toolCall",
+                  id: orphanCallId,
+                  name: "bash",
+                  arguments: { __parseError: "Unterminated string" },
+                },
+              ],
+              api: "openai-completions",
+              provider: "mock-openai",
+              model: "mock-gpt-vision",
+              usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+              stopReason: "error",
+              errorMessage: "ECONNRESET",
+              retryRecovery: {
+                kind: "auto-retry",
+                status: "recovered",
+                attempt: 1,
+                recoveredAt: nowIso,
+                recovery: "plain",
+                note: "error; retried",
+              },
+              timestamp: nowMs,
+            },
+          },
+          {
+            type: "message",
+            id: orphanResultId,
+            parentId: errAssistantId,
+            timestamp: nowIso,
+            message: {
+              role: "toolResult",
+              toolCallId: orphanCallId,
+              toolName: "bash",
+              content: [
+                {
+                  type: "text",
+                  text: "Tool call was not executed because the provider stream ended with an error before the tool could run.",
+                },
+              ],
+              details: {
+                __synthetic: true,
+                source: "assistant_stop_error",
+                executed: false,
+              },
+              isError: true,
+              timestamp: nowMs + 1,
+            },
+          },
+          {
+            type: "message",
+            id: recoveredReplyId,
+            parentId: orphanResultId,
+            timestamp: nowIso,
+            message: {
+              role: "assistant",
+              content: [{ type: "text", text: "Recovered after auto-retry." }],
+              api: "openai-completions",
+              provider: "mock-openai",
+              model: "mock-gpt-vision",
+              usage: { input: 2300, output: 15, cacheRead: 2000, cacheWrite: 0, totalTokens: 2315 },
+              stopReason: "stop",
+              timestamp: nowMs + 2,
+            },
+          },
+        ];
+        fs.appendFileSync(
+          sessionFile,
+          extraEntries.map((e) => JSON.stringify(e)).join("\n") + "\n",
+          "utf8"
+        );
+
+        // 3. Cold-start --resume via real omp 19.4.9 -> Wp() drops errAssistantId and leaves orphanResultId!
+        session = await OmpRpcSession.start({
+          mockServer,
+          model: "mock-openai/mock-gpt-vision",
+          enableRpcUi: true,
+          existingTmpDir: session.tmpDir,
+          resumeSessionFile: sessionFile,
+          omitModel: false,
+          moltEnvConfig: {
+            nudgeGrowthTokens: 50_000,
+            requireNudge: false,
+            preserveRecentMessages: 1,
+            preserveRecentTokens: 5,
+          },
+        });
+
+        mockServer.enqueue({
+          text: "Resumed with b1 still folded!",
+          usage: { promptTokens: 2500, cachedTokens: 2000, outputTokens: 20 },
+        });
+        const resumedRes = await session.prompt("Continue after --resume");
+        expect(resumedRes.assistantMessages.at(-1)?.stopReason).toBe("stop");
+
+        const reqResumed = mockServer.requests.at(-1)!;
+        const wireMsgs = inspectWireMessages(reqResumed);
+
+        // b1 MUST remain folded (NEVER unfolded by pre-existing orphan toolResult!)
+        expect(findFoldBlockInRequest(reqResumed, "b1")).not.toBeNull();
+        expect(
+          wireMsgs.some((m) => m.text.includes("SECRET_FOLDED_RAW_TOKEN_T21"))
+        ).toBe(false);
+
+        // Verify omp really passed the orphan toolResult through (convertToLlm renders <stale-tool-result>)
+        expect(
+          wireMsgs.some(
+            (m) =>
+              m.text.includes("<stale-tool-result") &&
+              m.text.includes(orphanCallId)
+          )
+        ).toBe(true);
+
+        // Zero tool-pairing fallback warning notifications!
+        expect(
+          resumedRes.notifications.some((n) =>
+            n.message.includes("tool-pairing guard bypassed")
+          )
+        ).toBe(false);
+      } finally {
+        await session.cleanup();
+      }
+    },
+    60_000
+  );
 });

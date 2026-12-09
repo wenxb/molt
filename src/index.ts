@@ -46,6 +46,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
 
   let inAutoCompaction = false;
   let shakeWarned = false;
+  let lastPairingFallbackSig: string | null = null;
 
   const getConfig = (ctx: ExtensionContext): MoltConfig => {
     const cwd = ctx.cwd ?? ctx.sessionManager?.getCwd?.() ?? pi.cwd;
@@ -163,6 +164,26 @@ export default function moltExtension(pi: ExtensionAPI): void {
     }
 
     const view = buildFoldedView(messages, alignment, branchState);
+    if (
+      view.pairingFallbackTriggered &&
+      view.foldedBlockIds.length < branchState.activeBlocks.length
+    ) {
+      const droppedCount =
+        branchState.activeBlocks.length - view.foldedBlockIds.length;
+      const fallbackSig = `${branchState.activeBlocksSig}:${view.foldedBlockIds.join(",")}`;
+      if (lastPairingFallbackSig !== fallbackSig) {
+        lastPairingFallbackSig = fallbackSig;
+        const msg = `molt warning: tool-pairing guard bypassed ${droppedCount}/${branchState.activeBlocks.length} fold block(s) to preserve valid tool call pairing.`;
+        pi.logger?.warn?.(msg);
+        try {
+          ctx.ui?.notify?.(msg, "warning");
+        } catch {
+          // ignore UI errors in headless mode
+        }
+      }
+    } else if (!view.pairingFallbackTriggered) {
+      lastPairingFallbackSig = null;
+    }
     const renderedEstimateBeforeNudge = estimateMessagesTokens(view.messages);
     const stableRenderedEstimate = Math.max(
       0,
@@ -388,6 +409,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
     economics.resetForBranchTransition();
     cacheLedger.onBranchTransition();
     emergencyPause.reset();
+    lastPairingFallbackSig = null;
     refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause);
   });
 
@@ -403,6 +425,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
     cacheLedger.reset();
     emergencyPause.reset();
     shakeWarned = false;
+    lastPairingFallbackSig = null;
     refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause);
   });
 
@@ -410,6 +433,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
     economics.resetForBranchTransition();
     cacheLedger.onBranchTransition();
     emergencyPause.reset();
+    lastPairingFallbackSig = null;
     refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause);
   });
 
@@ -417,6 +441,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
     economics.resetForBranchTransition();
     cacheLedger.onBranchTransition();
     emergencyPause.reset();
+    lastPairingFallbackSig = null;
     refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause);
   });
 
@@ -424,6 +449,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
     economics.resetForBranchTransition();
     cacheLedger.reset();
     emergencyPause.reset();
+    lastPairingFallbackSig = null;
     refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause);
   });
 
