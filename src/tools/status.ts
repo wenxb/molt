@@ -5,6 +5,7 @@ import {
   extractPricingMultipliers,
   toGatePricing,
 } from "../economics.ts";
+import type { EmergencyPauseGuard } from "../emergency-pause.ts";
 import { renderFoldBlockText } from "../fold-view.ts";
 import {
   buildBlockSpanMap,
@@ -33,10 +34,18 @@ export function formatMoltStatusReport(params: {
   ctx: ExtensionContext;
   config: MoltConfig;
   economics: EconomicsEngine;
+  emergencyPause?: EmergencyPauseGuard;
   scope: "all" | "uncompressed" | "blocks";
   includeNudgeGate?: boolean;
 }): string {
-  const { ctx, config, economics, scope, includeNudgeGate = false } = params;
+  const {
+    ctx,
+    config,
+    economics,
+    emergencyPause,
+    scope,
+    includeNudgeGate = false,
+  } = params;
   const branch = ctx.sessionManager.getBranch();
   const extracted = extractBranchNodes(branch);
   const { postResetBranch, activeNodes } = extracted;
@@ -197,6 +206,13 @@ export function formatMoltStatusReport(params: {
           : ", n*_gate=n/a";
       lines.push(
         `Nudge Gate: blocked (${gateDecision.reason}${cooldownPart}${nStarPart}, r_gate=${gatePricing.r.toFixed(2)})`
+      );
+    }
+
+    const activePause = emergencyPause?.getActivePause() ?? null;
+    if (activePause) {
+      lines.push(
+        `Emergency Pause: ACTIVE (${formatTokens(activePause.promptTokens)} / ${formatTokens(activePause.contextWindow)} — ask model to call compress, run /compact, or start a new session)`
       );
     }
   }

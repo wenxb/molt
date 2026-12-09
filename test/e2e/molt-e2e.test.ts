@@ -3467,4 +3467,195 @@ describe("molt real omp v19.4.8 E2E & Prompt Cache verification suite", () => {
     },
     60_000
   );
+
+  // =========================================================================
+  // T20: 95% Emergency Notify + Pause Session Guard (No Built-in Auto-Compaction)
+  // =========================================================================
+  test(
+    "T20: >= 95% notifies & pauses tool loop without host auto-compaction, allows manual molt_status->compress recovery, and re-pauses non-molt loops",
+    async () => {
+      await withSession(
+        {
+          model: "mock-openai/mock-gpt-vision",
+          contextWindow: 20_000,
+          enableRpcUi: true,
+          compaction: {
+            enabled: true,
+            supersedeReads: false,
+            dropUseless: false,
+          },
+          moltEnvConfig: {
+            contextWindowOverride: 20_000,
+            emergencyThresholdPct: 0.95,
+            requireNudge: false,
+            preserveRecentMessages: 1,
+            preserveRecentTokens: 5,
+          },
+          workFiles: {
+            "f1.txt": makePayload("F1_DATA", 1500),
+            "f2.txt": "small f2 content\n",
+            "f3.txt": "small f3 should not be read\n",
+          },
+        },
+        async (session) => {
+          // Setup prompt: create a clean foldable range m0002..m0004 below 95%
+          mockServer.enqueue(
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f1.txt" } }],
+              usage: { promptTokens: 8_000, cachedTokens: 0, outputTokens: 20 },
+            },
+            {
+              text: "Finished reading f1.",
+              usage: { promptTokens: 10_000, cachedTokens: 7_500, outputTokens: 20 },
+            }
+          );
+          const setupRes = await session.prompt("Read f1 first");
+          expect(setupRes.assistantMessages.at(-1)?.stopReason).toBe("stop");
+          expect(mockServer.requests.length).toBe(2);
+
+          // Part A: Unattended tool loop crosses 95% (19,300 / 20,000 = 96.5%)
+          // Turn 2 (read f3.txt) MUST NOT execute and host auto-compaction MUST stay vetoed!
+          const reqBeforeA = mockServer.requests.length;
+          mockServer.enqueue(
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f2.txt" } }],
+              usage: { promptTokens: 19_300, cachedTokens: 10_000, outputTokens: 20 },
+            },
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f3.txt" } }],
+              usage: { promptTokens: 19_700, cachedTokens: 19_000, outputTokens: 20 },
+            },
+            {
+              text: "Should never reach turn 3.",
+              usage: { promptTokens: 19_800, cachedTokens: 19_500, outputTokens: 20 },
+            }
+          );
+          const pauseRes = await session.prompt("Read f2 and then f3");
+
+          // Exactly 1 LLM request executed for Part A (Turn 2 was aborted before model call!)
+          expect(mockServer.requests.length - reqBeforeA).toBe(1);
+          expect(pauseRes.toolResults.map((t) => t.toolName)).toEqual(["read"]);
+
+          // Warning notification surfaced + status bar shows 97% paused
+          const pauseNotices = pauseRes.notifications.filter(
+            (n) => n.notifyType === "warning" && n.message.includes("Session paused")
+          );
+          expect(pauseNotices.length).toBe(1);
+          expect(pauseNotices[0]!.message).toContain("96.5%");
+
+          const pauseStatuses = pauseRes.statusUpdates
+            .filter((s) => s.statusKey === "molt")
+            .map((s) => s.statusText ?? "");
+          expect(pauseStatuses.at(-1)).toContain("97% paused");
+
+          // Zero host compaction entries (omp built-in auto-compaction remains vetoed!)
+          const entriesAfterA = (await session.getEntries()).entries;
+          expect(entriesAfterA.some((e) => e.type === "compaction")).toBe(false);
+
+          // /molt status shows Emergency Pause: ACTIVE with zero window-%
+          const statusPausedText = extractSlashText(
+            await session.runSlashCommand("/molt status")
+          );
+          const pauseLine = statusPausedText
+            .split("\n")
+            .find((l) => l.startsWith("Emergency Pause:"));
+          expect(pauseLine).toBeDefined();
+          expect(pauseLine!).toContain("ACTIVE (19.3K / 20.0K");
+          expect(pauseLine!).not.toContain("%");
+
+          // Part B: Manual human rescue via molt_status (1-turn grace) -> compress -> < 95% recovery
+          // Clear unused enqueued responses from Part A first
+          mockServer.clearQueue();
+          const reqBeforeB = mockServer.requests.length;
+          mockServer.enqueue(
+            {
+              toolCalls: [{ name: "molt_status", arguments: { scope: "uncompressed" } }],
+              usage: { promptTokens: 19_400, cachedTokens: 19_000, outputTokens: 20 },
+            },
+            {
+              toolCalls: [
+                {
+                  name: "compress",
+                  arguments: {
+                    content: `m0002..m0004 read-f1\n${makeSummaryOfTokens("F1_DATA", 100)}`,
+                  },
+                },
+              ],
+              usage: { promptTokens: 19_500, cachedTokens: 19_200, outputTokens: 80 },
+            },
+            {
+              text: "Compressed b1 and context is healthy again.",
+              usage: { promptTokens: 8_500, cachedTokens: 4_000, outputTokens: 25 },
+            }
+          );
+          const rescueRes = await session.prompt(
+            "Inspect molt_status then call compress on earlier f1 read"
+          );
+
+          expect(mockServer.requests.length - reqBeforeB).toBe(3);
+          expect(rescueRes.assistantMessages.at(-1)?.stopReason).toBe("stop");
+          expect(rescueRes.toolResults.map((t) => t.toolName)).toEqual([
+            "molt_status",
+            "compress",
+          ]);
+          expect(rescueRes.toolResults.every((t) => t.isError !== true)).toBe(true);
+
+          const entriesAfterB = (await session.getEntries()).entries;
+          expect(extractMoltEntries(entriesAfterB).length).toBeGreaterThanOrEqual(1);
+
+          // Pause badge & /molt status ACTIVE banner cleared automatically
+          const rescueStatuses = rescueRes.statusUpdates
+            .filter((s) => s.statusKey === "molt")
+            .map((s) => s.statusText ?? "");
+          expect(rescueStatuses.at(-1)).toContain("molt: 1b (T1:1)");
+          expect(rescueStatuses.at(-1)).not.toContain("paused");
+
+          const statusRecoveredText = extractSlashText(
+            await session.runSlashCommand("/molt status")
+          );
+          expect(statusRecoveredText).not.toContain("Emergency Pause: ACTIVE");
+
+          // Part C: Re-hit >= 95% on a stop turn, then verify a manual prompt starting a non-molt
+          // tool loop while still >= 95% gets re-paused after Turn 1 (cannot spiral to 100%).
+          mockServer.enqueue({
+            text: "Context grew back to 96%.",
+            usage: { promptTokens: 19_200, cachedTokens: 8_500, outputTokens: 20 },
+          });
+          const stopPauseRes = await session.prompt("Do more work until 96%");
+          expect(stopPauseRes.assistantMessages.at(-1)?.stopReason).toBe("stop");
+          expect(
+            stopPauseRes.notifications.some(
+              (n) => n.notifyType === "warning" && n.message.includes("96.0%")
+            )
+          ).toBe(true);
+
+          const reqBeforeC = mockServer.requests.length;
+          mockServer.enqueue(
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f2.txt" } }],
+              usage: { promptTokens: 19_400, cachedTokens: 19_000, outputTokens: 20 },
+            },
+            {
+              toolCalls: [{ name: "read", arguments: { path: "f3.txt" } }],
+              usage: { promptTokens: 19_900, cachedTokens: 19_200, outputTokens: 20 },
+            }
+          );
+          const nonMoltRes = await session.prompt("Read f2 then f3 without compressing");
+
+          // Turn 1 of manual prompt ran, non-molt tool loop re-paused immediately -> Turn 2 (read f3.txt) NEVER ran!
+          expect(mockServer.requests.length - reqBeforeC).toBe(1);
+          expect(
+            nonMoltRes.notifications.some(
+              (n) => n.notifyType === "warning" && n.message.includes("97.0%")
+            )
+          ).toBe(true);
+          const rePauseStatuses = nonMoltRes.statusUpdates
+            .filter((s) => s.statusKey === "molt")
+            .map((s) => s.statusText ?? "");
+          expect(rePauseStatuses.at(-1)).toContain("97% paused");
+        }
+      );
+    },
+    60_000
+  );
 });
