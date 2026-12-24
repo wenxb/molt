@@ -175,7 +175,6 @@ export interface ExtensionContext {
   mode?: string;
   isIdle?(): boolean;
   hasPendingMessages?(): boolean;
-  abort?(): void;
   cwd?: string;
 }
 
@@ -679,14 +678,6 @@ export interface SentContextSnapshot {
   messageFingerprints: string[];
   systemPromptHash: string;
   sentAtMs: number;
-}
-
-export interface EmergencyPauseSnapshot {
-  promptTokens: number;
-  contextWindow: number;
-  usagePct: number;
-  thresholdPct: number;
-  triggeredAtTurnSeq: number;
 }
 
 export interface ExportedFileRecord {

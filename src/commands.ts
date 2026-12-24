@@ -1,7 +1,6 @@
 import { extractBranchNodes } from "./branch-align.ts";
 import type { CacheLedger } from "./cache-ledger.ts";
 import type { EconomicsEngine } from "./economics.ts";
-import type { EmergencyPauseGuard } from "./emergency-pause.ts";
 import { MOLT_CUSTOM_TYPE, replayBranchState } from "./state.ts";
 import { formatTokens } from "./tokens.ts";
 import { formatMoltStatusReport } from "./tools/status.ts";
@@ -16,8 +15,7 @@ import type {
 export function formatStatusBarText(
   branchState: ReplayedBranchState,
   ctx: ExtensionContext,
-  cacheLedger?: CacheLedger,
-  emergencyPause?: EmergencyPauseGuard
+  cacheLedger?: CacheLedger
 ): string {
   const base = !branchState.enabled
     ? "molt: off"
@@ -41,16 +39,9 @@ export function formatStatusBarText(
           return `molt: ${branchState.activeBlocks.length}b (${tiers.join(" ")}) -${formatTokens(saved)}`;
         })();
 
-  const pauseBadge = branchState.enabled
-    ? emergencyPause?.formatStatusBarBadge() ?? null
-    : null;
-  const cacheAlertBadge = branchState.enabled
+  const alertBadge = branchState.enabled
     ? cacheLedger?.formatHealthAlertBadge() ?? null
     : null;
-  const alertBadge =
-    pauseBadge && cacheAlertBadge
-      ? `${pauseBadge} | ${cacheAlertBadge.replace(/^⚠\s*/, "")}`
-      : pauseBadge ?? cacheAlertBadge;
   const raw = alertBadge ? `${base} ${alertBadge}` : base;
 
   try {
@@ -70,8 +61,7 @@ export function formatStatusBarText(
 export function refreshStatusBar(
   ctx: ExtensionContext,
   config: MoltConfig,
-  cacheLedger?: CacheLedger,
-  emergencyPause?: EmergencyPauseGuard
+  cacheLedger?: CacheLedger
 ): void {
   try {
     const branch = ctx.sessionManager.getBranch();
@@ -79,7 +69,7 @@ export function refreshStatusBar(
     const branchState = replayBranchState(postResetBranch, activeNodes, config);
     ctx.ui?.setStatus?.(
       "molt",
-      formatStatusBarText(branchState, ctx, cacheLedger, emergencyPause)
+      formatStatusBarText(branchState, ctx, cacheLedger)
     );
   } catch {
     // status bar update is best-effort
@@ -117,11 +107,10 @@ export interface CommandDeps {
   getConfig: (ctx: ExtensionContext) => MoltConfig;
   economics: EconomicsEngine;
   cacheLedger: CacheLedger;
-  emergencyPause?: EmergencyPauseGuard;
 }
 
 export function registerMoltCommand(deps: CommandDeps): void {
-  const { pi, getConfig, economics, cacheLedger, emergencyPause } = deps;
+  const { pi, getConfig, economics, cacheLedger } = deps;
 
   pi.registerCommand("molt", {
     description:
@@ -148,7 +137,6 @@ export function registerMoltCommand(deps: CommandDeps): void {
           ctx,
           config,
           economics,
-          emergencyPause,
           scope: "all",
           includeNudgeGate: true,
         });
@@ -211,7 +199,7 @@ export function registerMoltCommand(deps: CommandDeps): void {
         pi.appendEntry(MOLT_CUSTOM_TYPE, entry);
         economics.onManualBlockMutation();
         cacheLedger.registerManualMutation({ blockId: target });
-        refreshStatusBar(ctx, config, cacheLedger, emergencyPause);
+        refreshStatusBar(ctx, config, cacheLedger);
         emitCommandOutput(
           pi,
           ctx,
@@ -271,7 +259,7 @@ export function registerMoltCommand(deps: CommandDeps): void {
           blockId: target,
           newSummaryTokens: prevRev.summaryTokens,
         });
-        refreshStatusBar(ctx, config, cacheLedger, emergencyPause);
+        refreshStatusBar(ctx, config, cacheLedger);
         emitCommandOutput(
           pi,
           ctx,
@@ -297,7 +285,6 @@ export function registerMoltCommand(deps: CommandDeps): void {
         };
         pi.appendEntry(MOLT_CUSTOM_TYPE, entry);
         economics.onManualBlockMutation();
-        emergencyPause?.reset();
         if (branchState.activeBlocks.length === 0) {
           cacheLedger.registerManualMutation({ blockId: "__toggle__" });
         } else {
@@ -308,7 +295,7 @@ export function registerMoltCommand(deps: CommandDeps): void {
             });
           }
         }
-        refreshStatusBar(ctx, config, cacheLedger, emergencyPause);
+        refreshStatusBar(ctx, config, cacheLedger);
         emitCommandOutput(
           pi,
           ctx,

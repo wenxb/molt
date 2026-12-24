@@ -1,12 +1,8 @@
 import { alignMessagesWithBranch, extractBranchNodes } from "./branch-align.ts";
 import { CacheLedger } from "./cache-ledger.ts";
 import { refreshStatusBar, registerMoltCommand } from "./commands.ts";
-import { computeEffectiveThresholds, loadConfig } from "./config.ts";
-import {
-  EconomicsEngine,
-  extractPromptTokensFromUsage,
-} from "./economics.ts";
-import { EmergencyPauseGuard } from "./emergency-pause.ts";
+import { loadConfig } from "./config.ts";
+import { EconomicsEngine } from "./economics.ts";
 import { buildFoldedView } from "./fold-view.ts";
 import { injectTransientNudge } from "./nudge.ts";
 import { injectStaticDoctrine } from "./prompts.ts";
@@ -41,7 +37,6 @@ function buildModelKey(ctx: ExtensionContext): string {
 export default function moltExtension(pi: ExtensionAPI): void {
   const economics = new EconomicsEngine();
   const cacheLedger = new CacheLedger();
-  const emergencyPause = new EmergencyPauseGuard();
   const exportManager = new SecureExportManager();
 
   let inAutoCompaction = false;
@@ -63,7 +58,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
       economics,
       cacheLedger,
       onStateMutated: (ctx) =>
-        refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause),
+        refreshStatusBar(ctx, getConfig(ctx), cacheLedger),
     })
   );
 
@@ -98,7 +93,6 @@ export default function moltExtension(pi: ExtensionAPI): void {
     getConfig,
     economics,
     cacheLedger,
-    emergencyPause,
   });
 
   // ==========================================================================
@@ -155,11 +149,10 @@ export default function moltExtension(pi: ExtensionAPI): void {
       economics.billingBaseline = null;
       economics.lastSentSnapshot = null;
       economics.lastTransientNudgeTokens = 0;
-      emergencyPause.reset();
       cacheLedger.recordOutboundContext(messages, modelKey, Date.now(), {
         overheadTokens: cacheLedger.getEstimatedSystemPromptTokens(),
       });
-      refreshStatusBar(ctx, config, cacheLedger, emergencyPause);
+      refreshStatusBar(ctx, config, cacheLedger);
       return;
     }
 
@@ -200,27 +193,6 @@ export default function moltExtension(pi: ExtensionAPI): void {
       model: ctx.model,
       modelKey,
     });
-
-    const contextPause = emergencyPause.evaluateContext({
-      messages,
-      awaitingPostFoldUsage: economics.awaitingPostFoldUsage,
-    });
-    if (contextPause.shouldAbort) {
-      if (contextPause.notification) {
-        try {
-          ctx.ui?.notify?.(contextPause.notification, "warning");
-        } catch {
-          // ignore UI errors in headless mode
-        }
-      }
-      refreshStatusBar(ctx, config, cacheLedger, emergencyPause);
-      try {
-        ctx.abort?.();
-      } catch {
-        // ignore abort errors if host does not support abort
-      }
-      return { messages: view.messages };
-    }
 
     const outMessages = [...view.messages];
     let hadTransientNudge = false;
@@ -269,7 +241,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
       sentAtMs: nowMs,
     });
 
-    refreshStatusBar(ctx, config, cacheLedger, emergencyPause);
+    refreshStatusBar(ctx, config, cacheLedger);
 
     // L2: explicitly return `{ messages }` while preserving mutated object references (ZYt)
     return { messages: outMessages };
@@ -331,41 +303,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
       cacheLedger.clearPendingOutbound();
     }
 
-    if (branchState.enabled) {
-      const promptTokens = extractPromptTokensFromUsage(message?.usage);
-      const { contextWindow } = computeEffectiveThresholds(
-        config,
-        ctx.model?.contextWindow
-      );
-      const turnPause = emergencyPause.evaluateTurnEnd({
-        message,
-        promptTokens,
-        contextWindow,
-        thresholdPct: config.emergencyThresholdPct,
-        awaitingPostFoldUsage: economics.awaitingPostFoldUsage,
-        turnSeq: economics.currentTurnSeq,
-      });
-      if (turnPause.notification) {
-        try {
-          ctx.ui?.notify?.(turnPause.notification, "warning");
-        } catch {
-          // ignore UI errors in headless mode
-        }
-      }
-      if (turnPause.shouldAbort) {
-        refreshStatusBar(ctx, config, cacheLedger, emergencyPause);
-        try {
-          ctx.abort?.();
-        } catch {
-          // ignore abort errors if host does not support abort
-        }
-        return;
-      }
-    } else {
-      emergencyPause.reset();
-    }
-
-    refreshStatusBar(ctx, config, cacheLedger, emergencyPause);
+    refreshStatusBar(ctx, config, cacheLedger);
   });
 
   // ==========================================================================
@@ -408,49 +346,44 @@ export default function moltExtension(pi: ExtensionAPI): void {
   pi.on("session_compact", (_event, ctx) => {
     economics.resetForBranchTransition();
     cacheLedger.onBranchTransition();
-    emergencyPause.reset();
     lastPairingFallbackSig = null;
-    refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause);
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   // ==========================================================================
   // 7. Full Session Lifecycle Hooks (start, switch, branch, tree, clear, shutdown)
   // ==========================================================================
   pi.on("session_start", (_event, ctx) => {
-    refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause);
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   pi.on("session_switch", (_event, ctx) => {
     economics.resetForBranchTransition();
     cacheLedger.reset();
-    emergencyPause.reset();
     shakeWarned = false;
     lastPairingFallbackSig = null;
-    refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause);
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   pi.on("session_branch", (_event, ctx) => {
     economics.resetForBranchTransition();
     cacheLedger.onBranchTransition();
-    emergencyPause.reset();
     lastPairingFallbackSig = null;
-    refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause);
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   pi.on("session_tree", (_event, ctx) => {
     economics.resetForBranchTransition();
     cacheLedger.onBranchTransition();
-    emergencyPause.reset();
     lastPairingFallbackSig = null;
-    refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause);
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   pi.on("session_clear", (_event, ctx) => {
     economics.resetForBranchTransition();
     cacheLedger.reset();
-    emergencyPause.reset();
     lastPairingFallbackSig = null;
-    refreshStatusBar(ctx, getConfig(ctx), cacheLedger, emergencyPause);
+    refreshStatusBar(ctx, getConfig(ctx), cacheLedger);
   });
 
   pi.on("session_shutdown", () => {
