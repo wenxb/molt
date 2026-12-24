@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Native in-process incremental hierarchical context management extension for omp (oh-my-pi)",
+  "license": "SEE LICENSE IN LICENSE",
   "main": "src/index.ts",
   "scripts": {
     "typecheck": "tsc --noEmit",

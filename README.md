@@ -1,5 +1,7 @@
 # molt
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 Native in-process incremental hierarchical context management extension for `omp` (`oh-my-pi` v19.4.8+).
 
 `molt` brings model-driven 3-tier LSM-tree folding (`Tier 1 -> Tier 2 -> Tier 3`), byte-level Prompt Cache protection, online Cache Break-even admission, and a 4-section `/molt cache` attribution ledger directly inside `omp` with **zero runtime dependencies**, no MITM proxy, and no external SQLite database.
